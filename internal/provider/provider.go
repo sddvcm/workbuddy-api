@@ -134,6 +134,11 @@ type ModelInfo struct {
 	SupportsImages    bool // 支持图像输入（多模态视觉）
 	SupportsReasoning bool // 支持思考/推理模式
 	SupportsTools     bool // 支持函数/工具调用
+	// ReasoningEfforts 上游目录声明的可选思考档位（如 low/high/max），原样保序。
+	// 空 = 上游未声明；消费方不得据此猜测档位。
+	ReasoningEfforts []string
+	// DefaultReasoningEffort 上游声明的默认思考档位；空 = 未声明。
+	DefaultReasoningEffort string
 }
 
 // InputModalities 按 OpenAI 生态惯例给出输入模态列表（OpenRouter/llama.cpp 的

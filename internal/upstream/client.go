@@ -374,6 +374,8 @@ type catalogModel struct {
 	SupportsReasoning  bool `json:"supportsReasoning"`
 	SupportsToolCall   bool `json:"supportsToolCall"`
 	DisabledMultimodal bool `json:"disabledMultimodal"`
+	// 思考档位声明；部分模型（如 auto）只有 effort/summary，没有可选档位
+	Reasoning provider.CatalogReasoning `json:"reasoning"`
 }
 
 // FetchModels 调上游动态模型接口。
@@ -402,18 +404,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
-			Models []struct {
-				ID              string `json:"id"`
-				Name            string `json:"name"`
-				MaxInputTokens  int64  `json:"maxInputTokens"`
-				MaxOutputTokens int64  `json:"maxOutputTokens"`
-				Disabled        bool   `json:"disabled"`
-				// 能力字段（国内版目录同样返回，实测可用）
-				SupportsImages     bool `json:"supportsImages"`
-				SupportsReasoning  bool `json:"supportsReasoning"`
-				SupportsToolCall   bool `json:"supportsToolCall"`
-				DisabledMultimodal bool `json:"disabledMultimodal"`
-			} `json:"models"`
+			Models []catalogModel `json:"models"`
 			Agents []struct {
 				Name   string   `json:"name"`
 				Models []string `json:"models"`
@@ -456,6 +447,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			SupportsImages:    m.SupportsImages && !m.DisabledMultimodal,
 			SupportsReasoning: m.SupportsReasoning,
 			SupportsTools:     m.SupportsToolCall,
+			// 思考档位：上游声明什么就透传什么
+			ReasoningEfforts:       m.Reasoning.SupportedEfforts,
+			DefaultReasoningEffort: m.Reasoning.DefaultEffort,
 		})
 	}
 	if len(out) == 0 {

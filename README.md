@@ -65,7 +65,7 @@ Claude Code / Codex / Cursor / 任意 OpenAI 兼容客户端
 | `POST /v1/responses` | OpenAI Responses | 兼容 Codex CLI 的事件流格式 |
 | `POST /v1/messages` | Anthropic Messages | 兼容 Claude Code，含 tool_use 增量 |
 | `POST /v1/messages/count_tokens` | Anthropic | token 计数 |
-| `GET /v1/models` | OpenAI | 模型目录 |
+| `GET /v1/models` | OpenAI | 模型目录（含上游声明的思考档位 `reasoning_supported_efforts`） |
 
 三协议由**边缘兼容层**（`internal/gateway`）转成内部统一的调用，
 内层 handler 不动。`reasoning_content` 在 Anthropic 协议下正确映射为
