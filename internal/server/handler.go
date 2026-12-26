@@ -541,6 +541,17 @@ func (h *Handler) buildModelEntry(k provider.Kind, mi provider.ModelInfo) map[st
 		"input_modalities": mi.InputModalities(),
 		"modality":         mi.Modality(),
 	}
+	// 思考能力与档位：只透传上游目录声明过的值，未声明则不输出（缺失 = 未知，
+	// 不等于「不支持」），让客户端能直接列出可选档位而不必手工逐个配置。
+	if mi.SupportsReasoning {
+		entry["supports_reasoning"] = true
+	}
+	if len(mi.ReasoningEfforts) > 0 {
+		entry["reasoning_supported_efforts"] = mi.ReasoningEfforts
+	}
+	if mi.DefaultReasoningEffort != "" {
+		entry["reasoning_default_effort"] = mi.DefaultReasoningEffort
+	}
 	return entry
 }
 

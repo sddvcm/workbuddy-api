@@ -62,3 +62,28 @@ func TestHardcodedTablesDeclareNoCapabilities(t *testing.T) {
 		}
 	}
 }
+
+// TestMergeV3KeepsReasoningEfforts v3 声明了思考档位时以 v3 为准，否则保留 v2 的声明。
+func TestMergeV3KeepsReasoningEfforts(t *testing.T) {
+	parse := func(raw string) (m catalogModel) {
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	v2 := []catalogModel{
+		parse(`{"id":"a","reasoning":{"supportedEfforts":["low"],"defaultEffort":"low"}}`),
+		parse(`{"id":"b","reasoning":{"supportedEfforts":["low"],"defaultEffort":"low"}}`),
+	}
+	v3 := []catalogModel{
+		parse(`{"id":"a","reasoning":{"supportedEfforts":["low","high"],"defaultEffort":"high"}}`),
+		parse(`{"id":"b"}`),
+	}
+	out, _ := mergeV3(v2, v3)
+	if got := out[0].Reasoning; len(got.SupportedEfforts) != 2 || got.DefaultEffort != "high" {
+		t.Errorf("a 应取 v3 声明，得到 %+v", got)
+	}
+	if got := out[1].Reasoning; len(got.SupportedEfforts) != 1 || got.DefaultEffort != "low" {
+		t.Errorf("b 应保留 v2 声明，得到 %+v", got)
+	}
+}

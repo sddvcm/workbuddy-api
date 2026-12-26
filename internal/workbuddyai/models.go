@@ -32,6 +32,8 @@ type catalogModel struct {
 	SupportsReasoning  bool `json:"supportsReasoning"`
 	SupportsToolCall   bool `json:"supportsToolCall"`
 	DisabledMultimodal bool `json:"disabledMultimodal"`
+
+	Reasoning provider.CatalogReasoning `json:"reasoning"` // 思考档位声明
 }
 
 // imageOK 判定该模型可否接收图像输入：
@@ -73,8 +75,8 @@ type catalogCache struct {
 	colors  map[string]string
 	fetched time.Time
 
-	v3      []catalogModel // /v3/config 全量模型面（不过滤）
-	v3OK    bool           // v3 探测是否成功过（失败不写缓存，避免负缓存住坏结果）
+	v3        []catalogModel // /v3/config 全量模型面（不过滤）
+	v3OK      bool           // v3 探测是否成功过（失败不写缓存，避免负缓存住坏结果）
 	v3Fetched time.Time
 }
 
@@ -255,6 +257,9 @@ func mergeV3(v2 []catalogModel, v3 []catalogModel) ([]catalogModel, map[string]s
 			}
 			m.SupportsImages = vm.SupportsImages || m.SupportsImages
 			m.SupportsToolCall = vm.SupportsToolCall || m.SupportsToolCall
+			if len(vm.Reasoning.SupportedEfforts) > 0 {
+				m.Reasoning = vm.Reasoning
+			}
 		}
 		if m.ID == "" || seen[m.ID] {
 			continue
