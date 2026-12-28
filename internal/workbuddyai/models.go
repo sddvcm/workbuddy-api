@@ -482,6 +482,11 @@ func Classify(status int, body string) provider.ErrKind {
 		return provider.ErrServer
 	}
 	if status >= 400 {
+		// 同 CN 渠道：上游拦截节点会返回 HTTP 400 空 body，属于请求级拦截而非账号错误，
+		// 避免落入 ErrClient 触发跨账号轮换与累计错误冷却。
+		if status == http.StatusBadRequest && strings.TrimSpace(body) == "" {
+			return provider.ErrContentBlocked
+		}
 		if strings.Contains(lower, "blocked by security policy") ||
 			strings.Contains(lower, "unapproved channel") ||
 			strings.Contains(lower, "illegal api invocation") {

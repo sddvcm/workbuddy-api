@@ -31,6 +31,9 @@ func TestClassify(t *testing.T) {
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},
+		{400, ``, ErrContentBlocked},
+		{400, `   `, ErrContentBlocked},
+		{400, `{"code":11101,"msg":"bad params"}`, ErrClient},
 	}
 	for _, c := range cases {
 		if got := Classify(c.status, c.body); got != c.want {

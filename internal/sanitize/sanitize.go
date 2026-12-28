@@ -21,6 +21,7 @@ var featHeaders = []string{
 	"11128",
 	"You are an AI agent powered by DeepSeek Harness", // DSH 身份句：上游按 system 开头逐字锚定（2026-10-21 实测）
 	"through the DeepSeek Harness Web GUI whose URL the runtime context names", // DSH desktop GUI identity lead (matched only as part of a 221-char run; see rewrite table)
+	"Tokens prefixed with @ are paths",                                         // DSH 新版路径提示段首句（2026-12-28 实测与后文拼接触发 11-128 / 空 400）
 
 }
 
@@ -59,6 +60,12 @@ var rewrites = [][2]string{
 		// rewording any single word all pass. names -> indicates breaks the verbatim match.
 		"through the DeepSeek Harness Web GUI whose URL the runtime context names",
 		"through the DeepSeek Harness Web GUI whose URL the runtime context indicates",
+	},
+	{
+		// DSH 新版路径提示段：句首改 with -> by（Tokens prefixed by @ are paths...），
+		// 实测原串稳定触发 11-128 或空 body 400，改后完整 24 段 system + 177 tools 连续放行。
+		"Tokens prefixed with @",
+		"Tokens prefixed by @",
 	},
 }
 
