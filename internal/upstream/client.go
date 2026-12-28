@@ -91,6 +91,12 @@ func Classify(status int, body string) ErrKind {
 		return ErrServer
 	}
 	if status >= 400 {
+		// 上游拦截链路的另一种返回形态：HTTP 400 且空 body（与 11-128 同一批指纹触发，
+		// 2026-12-28 实测同一提示词在不同上游节点间交替返回 11-128 JSON 与空 400）。
+		// 必须按请求级拦截处理：不罚号、不计 NoteError、不换号重试（ErrClient 会换号）。
+		if status == http.StatusBadRequest && strings.TrimSpace(body) == "" {
+			return ErrContentBlocked
+		}
 		// 专项分类在通用 4xx 之前：区分「请求问题」与「账号问题」。
 		if status == http.StatusBadRequest || status == http.StatusNotFound {
 			if strings.Contains(lower, "prompt is too long") || strings.Contains(lower, `"code":11115`) {
