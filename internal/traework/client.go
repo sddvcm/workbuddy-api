@@ -2,6 +2,7 @@ package traework
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -75,11 +76,17 @@ type Client struct {
 	PricingChannel string
 	// PricingPrimary 渠道主 function，去重时优先（即对话真实扣费的那一组）。
 	PricingPrimary string
+	// V5Enabled 启用 Trae CN agent-v5 对话通道（默认开启）。
+	// 2026-12-26 起上游 v3 llm_utils_chat 一律返回 4011 access_rejected [U002]，
+	// 官方客户端已迁移至 v5/generate（请求体密封 + ToolSearch/DeferExecuteTool 桥接）。
+	V5Enabled bool
+	// V5Base v5 网关基址（默认 V5AgentHost，测试可指向 httptest）。
+	V5Base string
 }
 
 func New() *Client {
 	tr := &http.Transport{MaxIdleConns: 100, MaxIdleConnsPerHost: 20, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
-	return &Client{HTTP: &http.Client{Timeout: 120 * time.Second, Transport: tr}, StreamHTTP: &http.Client{Transport: tr}, AgentHost: AgentHost, UgHost: UgHost, OAuthHost: OAuthHost, PricingHost: WorkHost, ClientID: ClientID, CheckinRetryDelay: 8 * time.Second, IdleTimeout: idle.DefaultTimeout, Function: Function, PricingFunctions: PricingFunctionsWork, PricingChannel: "traework", PricingPrimary: PricingPrimaryWork}
+	return &Client{HTTP: &http.Client{Timeout: 120 * time.Second, Transport: tr}, StreamHTTP: &http.Client{Transport: tr}, AgentHost: AgentHost, UgHost: UgHost, OAuthHost: OAuthHost, PricingHost: WorkHost, ClientID: ClientID, CheckinRetryDelay: 8 * time.Second, IdleTimeout: idle.DefaultTimeout, Function: Function, PricingFunctions: PricingFunctionsWork, PricingChannel: "traework", PricingPrimary: PricingPrimaryWork, V5Enabled: true}
 }
 
 // NewTraeCode 返回 TraeCode（代码版）专用 Client：function=solo_agent。
@@ -205,7 +212,15 @@ func normalizeExpiresAt(v int64) int64 {
 }
 
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body, c.Function)))
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if c.V5Enabled {
+		return c.chatStreamV5(ctx, a, body)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body, c.Function)))
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -231,6 +246,83 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	}
 	// 成功分支：cancel 所有权交给 idle.Monitor（其 Close 会 cancel；静默超时也会 cancel）。
 	return idle.Monitor(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+}
+
+// chatStreamV5 走 agent-v5 通道并把输出桥接为 SOLO SSE（内层 Stream/Aggregate 零改动复用）。
+// 注意非流式请求：内层 handler 通过 Aggregate 聚合 SOLO SSE 为 OpenAI JSON，同样完全兼容。
+func (c *Client) chatStreamV5(ctx context.Context, a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
+	if ctx.Err() != nil {
+		return nil, 0, nil, ctx.Err()
+	}
+	tools, effort, _ := parseV5Tools(body)
+	prompt := promptFromV5Body(body)
+	toolBudget := 0
+	for _, td := range tools {
+		toolBudget += v5TokensEstimate(td.Parameters) + 40
+	}
+	budget := v5MaxContextTokens - toolBudget
+	if budget < v5MaxContextTokens/4 {
+		budget = v5MaxContextTokens / 4
+	}
+	prompt = trimV5PromptToBudget(prompt, budget) + v5ToolRule(tools)
+	first := buildV5Payload(modelFromBody(body), c.Function, effort, prompt, tools, a)
+
+	// 先发起首个上游请求，拿到非 200 时可直接返回状态码与错误体给外层路由（换号/冷却决策），
+	// 不放进 pipe 内吞成流内 error——保证池级惩罚与统一路由 failover 正常工作。
+	rc, status, errBody, err := c.postV5(ctx, a, first)
+	if err != nil {
+		log.Printf("traework v5 chat_stream uid=%s: transport error: %v", a.UID, err)
+		return nil, 0, nil, err
+	}
+	if rc == nil || status >= 400 {
+		b := errBody
+		if rc != nil {
+			b, _ = io.ReadAll(io.LimitReader(rc, 1<<20))
+			rc.Close()
+		}
+		kind := Classify(status, string(b))
+		log.Printf("traework v5 chat_stream uid=%s: upstream %d %s body=%s", a.UID, status, kind, truncate(string(b), 200))
+		return nil, status, b, nil
+	}
+	// 上游已返回 200 SSE 头，接管流并交给翻译管道。
+	// 包装 pipe reader：Close 时关闭底层 pipe 并触发 context cancel 以中止上游连接。
+	v5Ctx, cancel := context.WithCancel(ctx)
+	pr, pw := io.Pipe()
+	go func() {
+		c.translateWithFirst(v5Ctx, pw, a, rc, body, first)
+		cancel()
+	}()
+	return &v5CancelReadCloser{pr: pr, cancel: cancel}, status, nil, nil
+}
+
+type v5CancelReadCloser struct {
+	pr     *io.PipeReader
+	cancel context.CancelFunc
+}
+
+func (r *v5CancelReadCloser) Read(p []byte) (int, error) { return r.pr.Read(p) }
+
+func (r *v5CancelReadCloser) Close() error {
+	r.cancel()
+	return r.pr.CloseWithError(io.EOF)
+}
+
+func promptFromV5Body(body []byte) string {
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	msgs, _ := obj["messages"].([]any)
+	p := flattenV5Prompt(msgs)
+	if p == "" {
+		return "Say hello."
+	}
+	return p
+}
+
+func modelFromBody(body []byte) string {
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	m, _ := obj["model"].(string)
+	return m
 }
 
 func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
