@@ -85,6 +85,8 @@ const catalogTTL = 10 * time.Minute
 var cache catalogCache
 
 // fetchCatalog 拉取目录（带 10 分钟缓存），返回 cli agent 过滤后的模型列表。
+// 上游已下线 /v2/enterprises/personal/models（404 Route Not Found），
+// 按顺序尝试 EpCatalog → EpCatalogConsole（/console 前缀实测 200）。
 func (c *Client) fetchCatalog(a *auth.Auth) ([]catalogModel, error) {
 	cache.mu.RLock()
 	if len(cache.models) > 0 && time.Since(cache.fetched) < catalogTTL {
@@ -94,28 +96,46 @@ func (c *Client) fetchCatalog(a *auth.Auth) ([]catalogModel, error) {
 	}
 	cache.mu.RUnlock()
 
-	req, err := http.NewRequest(http.MethodGet, c.base()+EpCatalog, nil)
+	var lastErr error
+	for _, path := range []string{EpCatalog, EpCatalogConsole} {
+		out, promo, err := c.fetchCatalogFrom(a, path)
+		if err == nil {
+			// 促销折扣并入缓存供 FetchModelPricing 使用（v2/console 响应带 modelPromotions）
+			cache.mu.Lock()
+			cache.models, cache.promo, cache.fetched = out, promo, time.Now()
+			cache.mu.Unlock()
+			return out, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (c *Client) fetchCatalogFrom(a *auth.Auth, path string) ([]catalogModel, map[string]float64, error) {
+	req, err := http.NewRequest(http.MethodGet, c.base()+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	commonHeaders(req)
-	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	req.Header.Set("X-User-Id", a.UID)
+	req.Header.Set("X-Domain", wbaiDomain)
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, nil, fmt.Errorf("models api %s status %d: %s", path, resp.StatusCode, truncate(string(raw), 120))
 	}
 	var env catalogResp
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("models parse: %w", err)
+		return nil, nil, fmt.Errorf("models parse: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("models api code=%d", env.Code)
+		return nil, nil, fmt.Errorf("models api code=%d", env.Code)
 	}
 
 	// cli agent 的模型 ID 顺序为准；models[] 提供元数据。
@@ -127,7 +147,7 @@ func (c *Client) fetchCatalog(a *auth.Auth) ([]catalogModel, error) {
 		}
 	}
 	if len(cliIDs) == 0 {
-		return nil, fmt.Errorf("models api: no cli agent models")
+		return nil, nil, fmt.Errorf("models api: no cli agent models")
 	}
 	byID := make(map[string]catalogModel, len(env.Data.Models))
 	for _, m := range env.Data.Models {
@@ -145,33 +165,20 @@ func (c *Client) fetchCatalog(a *auth.Auth) ([]catalogModel, error) {
 		out = append(out, m)
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("models api: empty cli list")
+		return nil, nil, fmt.Errorf("models api: empty cli list")
 	}
 
-	// 促销折扣：factor==0 表示当前免费；badge 供费率面板备注。
+	// 促销折扣：factor==0 表示当前免费。
 	promo := make(map[string]float64)
-	badges := make(map[string]string)
-	colors := make(map[string]string)
 	for _, p := range env.Data.ModelPromotions {
 		if !p.Enabled {
 			continue
 		}
 		for _, id := range p.Model {
 			promo[id] = p.Discount.Factor
-			if p.Badge.Label != "" {
-				badges[id] = p.Badge.Label
-			}
-			if p.Badge.Color != "" {
-				colors[id] = p.Badge.Color
-			}
 		}
 	}
-	_ = badges
-
-	cache.mu.Lock()
-	cache.models, cache.promo, cache.badges, cache.colors, cache.fetched = out, promo, badges, colors, time.Now()
-	cache.mu.Unlock()
-	return out, nil
+	return out, promo, nil
 }
 
 // fetchV3Catalog 抓取 /v3/config 全量模型面（2026-09-28 实测，issue #39）。
@@ -490,6 +497,16 @@ func Classify(status int, body string) provider.ErrKind {
 		if strings.Contains(lower, "blocked by security policy") ||
 			strings.Contains(lower, "unapproved channel") ||
 			strings.Contains(lower, "illegal api invocation") {
+			return provider.ErrContentBlocked
+		}
+		// 渠道校验拦截（code 11-128 / msg "request illegal" + displayTips
+		// "channel verification / official client"）：属请求级拦截而非账号故障，
+		// 绝不能落入 ErrAccountFault 冷却/禁用账号（换号重试同样结果）。
+		if strings.Contains(lower, `"code":11-128`) || strings.Contains(lower, `"code":"11-128"`) ||
+			strings.Contains(lower, "channel verification") ||
+			strings.Contains(lower, "official client") ||
+			strings.Contains(lower, "未通过渠道校验") ||
+			strings.Contains(lower, "渠道校验") {
 			return provider.ErrContentBlocked
 		}
 		if (status == 400 || status == 404) &&
