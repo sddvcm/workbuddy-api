@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -134,6 +135,11 @@ type ModelInfo struct {
 	SupportsImages    bool // 支持图像输入（多模态视觉）
 	SupportsReasoning bool // 支持思考/推理模式
 	SupportsTools     bool // 支持函数/工具调用
+	// ReasoningEfforts 上游目录声明的可选思考档位（如 low/high/max），原样保序。
+	// 空 = 上游未声明；消费方不得据此猜测档位。
+	ReasoningEfforts []string
+	// DefaultReasoningEffort 上游声明的默认思考档位；空 = 未声明。
+	DefaultReasoningEffort string
 }
 
 // InputModalities 按 OpenAI 生态惯例给出输入模态列表（OpenRouter/llama.cpp 的
@@ -194,6 +200,14 @@ type Upstream interface {
 	// 上游未返回 usage 时为 nil（调用方记 0 token + 请求数）。
 	Stream(w http.ResponseWriter, r io.Reader, model string) (map[string]any, error)
 	Aggregate(r io.Reader, model string) (map[string]any, error)
+}
+
+// ContextChatStreamer 是可选的带 context 对话流能力。
+// 实现方必须把 ctx 传入底层 HTTP 请求（含响应体读取），使调用方的取消或总超时
+// 能中断上游请求；未实现本接口的旧上游仍由调用方回退到 Upstream.ChatStream，
+// 保持向后兼容。
+type ContextChatStreamer interface {
+	ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error)
 }
 
 // StreamErrorClassifier 由「流内业务错误可分类」的渠道实现（当前 traework 的

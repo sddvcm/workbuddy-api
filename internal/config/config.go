@@ -216,6 +216,10 @@ type Config struct {
 		// MaxTokensCap 转发上游前对 max_tokens 封顶（0 = 不限制）。
 		// Anthropic 客户端常发 64000，而多数上游上限更低，导致直接 400。
 		MaxTokensCap int `json:"max_tokens_cap"`
+		// UnifiedModels 统一模型目录开关（默认 false，旧配置升级保持原行为）。
+		// true 时 /v1/models 只暴露去渠道前缀与倍率后缀的版本名（按版本合并），
+		// 带 channel/ 前缀的旧请求仍只指定该渠道；false 恢复原有目录与映射。
+		UnifiedModels bool `json:"unified_models"`
 	} `json:"compat"`
 
 	// Proxies 单渠道上游代理：key 为渠道 kind（workbuddy/traework/qoder/qodercn/

@@ -4,6 +4,7 @@ package upstream
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -91,6 +92,12 @@ func Classify(status int, body string) ErrKind {
 		return ErrServer
 	}
 	if status >= 400 {
+		// 上游拦截链路的另一种返回形态：HTTP 400 且空 body（与 11-128 同一批指纹触发，
+		// 2026-12-28 实测同一提示词在不同上游节点间交替返回 11-128 JSON 与空 400）。
+		// 必须按请求级拦截处理：不罚号、不计 NoteError、不换号重试（ErrClient 会换号）。
+		if status == http.StatusBadRequest && strings.TrimSpace(body) == "" {
+			return ErrContentBlocked
+		}
 		// 专项分类在通用 4xx 之前：区分「请求问题」与「账号问题」。
 		if status == http.StatusBadRequest || status == http.StatusNotFound {
 			if strings.Contains(lower, "prompt is too long") || strings.Contains(lower, `"code":11115`) {
@@ -329,8 +336,13 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 // 非 2xx 时 rc 为 nil、body 为上游响应体（供调用方 Classify(status, string(body))）、err 为 nil；
 // 只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	url := c.chatBase(a) + "/v2/chat/completions"
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(PrepareBody(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(PrepareBody(body)))
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -374,6 +386,8 @@ type catalogModel struct {
 	SupportsReasoning  bool `json:"supportsReasoning"`
 	SupportsToolCall   bool `json:"supportsToolCall"`
 	DisabledMultimodal bool `json:"disabledMultimodal"`
+	// 思考档位声明；部分模型（如 auto）只有 effort/summary，没有可选档位
+	Reasoning provider.CatalogReasoning `json:"reasoning"`
 }
 
 // FetchModels 调上游动态模型接口。
@@ -402,18 +416,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
-			Models []struct {
-				ID              string `json:"id"`
-				Name            string `json:"name"`
-				MaxInputTokens  int64  `json:"maxInputTokens"`
-				MaxOutputTokens int64  `json:"maxOutputTokens"`
-				Disabled        bool   `json:"disabled"`
-				// 能力字段（国内版目录同样返回，实测可用）
-				SupportsImages     bool `json:"supportsImages"`
-				SupportsReasoning  bool `json:"supportsReasoning"`
-				SupportsToolCall   bool `json:"supportsToolCall"`
-				DisabledMultimodal bool `json:"disabledMultimodal"`
-			} `json:"models"`
+			Models []catalogModel `json:"models"`
 			Agents []struct {
 				Name   string   `json:"name"`
 				Models []string `json:"models"`
@@ -456,6 +459,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 			SupportsImages:    m.SupportsImages && !m.DisabledMultimodal,
 			SupportsReasoning: m.SupportsReasoning,
 			SupportsTools:     m.SupportsToolCall,
+			// 思考档位：上游声明什么就透传什么
+			ReasoningEfforts:       m.Reasoning.SupportedEfforts,
+			DefaultReasoningEffort: m.Reasoning.DefaultEffort,
 		})
 	}
 	if len(out) == 0 {

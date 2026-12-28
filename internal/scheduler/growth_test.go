@@ -9,6 +9,7 @@ package scheduler
 // 全部用例不发真实网络请求。
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 // 并覆盖成长方法以记录调用情况（不触网）。
 type growthStub struct {
 	upstream.Client
-	redeemCalls  int
+	redeemCalls  atomic.Int32
 	travelCalls  int
 	lastLocation int
 	redeemErr    error
@@ -30,7 +31,7 @@ type growthStub struct {
 }
 
 func (g *growthStub) GrowthRedeemAndDraw(a *auth.Auth) (int, int, string, error) {
-	g.redeemCalls++
+	g.redeemCalls.Add(1)
 	return 1, 2, "stub-redeem", g.redeemErr
 }
 
@@ -69,8 +70,8 @@ func TestGrowthDisabledIsNoop(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 0 {
-		t.Fatalf("开关关闭却调用了兑换 %d 次", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 0 {
+		t.Fatalf("开关关闭却调用了兑换 %d 次", stub.redeemCalls.Load())
 	}
 	if stub.travelCalls != 0 {
 		t.Fatalf("开关关闭却调用了旅行 %d 次", stub.travelCalls)
@@ -84,8 +85,8 @@ func TestGrowthRedeemOnlyDoesNotTouchTravel(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 1 {
-		t.Fatalf("兑换调用 %d 次 want 1", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 1 {
+		t.Fatalf("兑换调用 %d 次 want 1", stub.redeemCalls.Load())
 	}
 	if stub.travelCalls != 0 {
 		t.Fatalf("旅行开关关闭却调用了 %d 次", stub.travelCalls)
@@ -102,8 +103,8 @@ func TestGrowthTravelOnlyDoesNotTouchRedeem(t *testing.T) {
 	if stub.travelCalls != 1 {
 		t.Fatalf("旅行调用 %d 次 want 1", stub.travelCalls)
 	}
-	if stub.redeemCalls != 0 {
-		t.Fatalf("兑换开关关闭却调用了 %d 次", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 0 {
+		t.Fatalf("兑换开关关闭却调用了 %d 次", stub.redeemCalls.Load())
 	}
 }
 
@@ -114,8 +115,8 @@ func TestGrowthBothEnabled(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 1 || stub.travelCalls != 1 {
-		t.Fatalf("redeem=%d travel=%d want 1/1", stub.redeemCalls, stub.travelCalls)
+	if stub.redeemCalls.Load() != 1 || stub.travelCalls != 1 {
+		t.Fatalf("redeem=%d travel=%d want 1/1", stub.redeemCalls.Load(), stub.travelCalls)
 	}
 }
 
@@ -141,8 +142,8 @@ func TestGrowthSkipsDisabledAccounts(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 0 || stub.travelCalls != 0 {
-		t.Fatalf("停用账号仍被处理：redeem=%d travel=%d", stub.redeemCalls, stub.travelCalls)
+	if stub.redeemCalls.Load() != 0 || stub.travelCalls != 0 {
+		t.Fatalf("停用账号仍被处理：redeem=%d travel=%d", stub.redeemCalls.Load(), stub.travelCalls)
 	}
 }
 
@@ -160,8 +161,8 @@ func TestGrowthIteratesAllAccounts(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 3 {
-		t.Fatalf("3 个账号应调用 3 次，实际 %d", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 3 {
+		t.Fatalf("3 个账号应调用 3 次，实际 %d", stub.redeemCalls.Load())
 	}
 }
 
@@ -195,8 +196,8 @@ func TestGrowthOneAccountFailureDoesNotStopOthers(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 2 {
-		t.Fatalf("首个账号失败后应继续处理第二个：calls=%d want 2", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 2 {
+		t.Fatalf("首个账号失败后应继续处理第二个：calls=%d want 2", stub.redeemCalls.Load())
 	}
 }
 
@@ -207,8 +208,8 @@ func TestGrowthTravelFailureDoesNotAffectRedeem(t *testing.T) {
 
 	s.RunGrowthNow()
 
-	if stub.redeemCalls != 1 {
-		t.Fatalf("旅行失败不应影响兑换：redeem=%d want 1", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 1 {
+		t.Fatalf("旅行失败不应影响兑换：redeem=%d want 1", stub.redeemCalls.Load())
 	}
 }
 
@@ -224,8 +225,8 @@ func TestRunGrowthOncePerDayMarksDay(t *testing.T) {
 	// 同一天再次触发：应被标记拦住，不再执行
 	s.runGrowthOncePerDay(now.Add(time.Hour))
 	time.Sleep(200 * time.Millisecond)
-	if stub.redeemCalls != 1 {
-		t.Fatalf("同日第二次触发不应执行：calls=%d want 1", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 1 {
+		t.Fatalf("同日第二次触发不应执行：calls=%d want 1", stub.redeemCalls.Load())
 	}
 
 	// 次日：允许再次执行
@@ -244,20 +245,20 @@ func TestRunGrowthOncePerDayNoopWhenDisabled(t *testing.T) {
 	if s.growthDoneDay != "" {
 		t.Fatalf("未启用时不应设置当日标记，得 %q", s.growthDoneDay)
 	}
-	if stub.redeemCalls != 0 {
-		t.Fatalf("未启用却执行了 %d 次", stub.redeemCalls)
+	if stub.redeemCalls.Load() != 0 {
+		t.Fatalf("未启用却执行了 %d 次", stub.redeemCalls.Load())
 	}
 }
 
 // waitCalls 轮询等待异步执行完成（避免固定 sleep 造成偶发失败）。
-func waitCalls(t *testing.T, counter *int, want int) {
+func waitCalls(t *testing.T, counter *atomic.Int32, want int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
-	for *counter < want && time.Now().Before(deadline) {
+	for counter.Load() < int32(want) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if *counter != want {
-		t.Fatalf("等待调用次数失败：得 %d want %d", *counter, want)
+	if counter.Load() != int32(want) {
+		t.Fatalf("等待调用次数失败：得 %d want %d", counter.Load(), want)
 	}
 }
 
@@ -379,8 +380,8 @@ func TestGrowthTasksIndependentOfRedeemTravel(t *testing.T) {
 
 	s.RunGrowthNow() // 只有任务开（growthStub 不实现任务入口）
 
-	if stub.redeemCalls != 0 || stub.travelCalls != 0 {
-		t.Fatalf("只开任务开关却触发了兑换/旅行：%d/%d", stub.redeemCalls, stub.travelCalls)
+	if stub.redeemCalls.Load() != 0 || stub.travelCalls != 0 {
+		t.Fatalf("只开任务开关却触发了兑换/旅行：%d/%d", stub.redeemCalls.Load(), stub.travelCalls)
 	}
 }
 

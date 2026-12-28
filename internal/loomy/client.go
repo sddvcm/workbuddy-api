@@ -2,6 +2,7 @@ package loomy
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -185,14 +186,30 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 
 // ChatStream 实现 provider.Upstream。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.chatStream(context.Background(), a, body, true)
+}
+
+// ChatStreamContext 供统一路由调用（server 统一分支经 provider.ContextChatStreamer 进入），
+// 把 ctx 传给底层 HTTP 请求（含响应体读取）。
+//
+// 与旧入口 ChatStream 的区别：统一路由的 server 已按实时模型目录把档位映射到该模型
+// 支持的档位，这里不再用静态 ladder 二次降级，只投影 enable_thinking 等开关字段。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.chatStream(ctx, a, body, false)
+}
+
+func (c *Client) chatStream(ctx context.Context, a *auth.Auth, body []byte, clampStatic bool) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// 校验集合 = 静态表 ∪ 已拉取到的动态目录（见 knownModel）。
 	if m := modelOf(body); m != "" && !c.knownModel(m) {
 		return nil, http.StatusBadRequest, []byte(unknownModelBody(m)), nil
 	}
-	projected := projectEffort(body)
+	projected := projectEffortMode(body, clampStatic)
 	logReasoningOnce(body, projected)
 
-	req, err := http.NewRequest(http.MethodPost, c.baseURL()+EpChat, bytes.NewReader(projected))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+EpChat, bytes.NewReader(projected))
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -252,6 +269,12 @@ func clampEffort(effort string) string {
 //
 // 只在客户端确实表达了档位时才补字段（未表达时保持原样，不替客户端做决定）。
 func projectEffort(body []byte) []byte {
+	return projectEffortMode(body, true)
+}
+
+// projectEffortMode 投影思考三件套；clampStatic=false 时保留调用方给定的档位，
+// 供已按动态模型目录完成档位映射的统一路由使用。
+func projectEffortMode(body []byte, clampStatic bool) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
@@ -265,8 +288,14 @@ func projectEffort(body []byte) []byte {
 	if effort == "" {
 		return body
 	}
-	effort = clampEffort(effort)
-	on := effort != "none"
+	on := !strings.EqualFold(effort, "none")
+	if clampStatic {
+		effort = clampEffort(effort)
+		on = effort != "none"
+	} else if strings.EqualFold(effort, "off") {
+		effort = "none"
+		on = false
+	}
 	obj["reasoning_effort"] = effort
 	obj["enable_thinking"] = on
 	if _, exists := obj["chat_template_kwargs"]; !exists {
@@ -432,6 +461,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 			SupportsImages:    m.Capabilities.Vision,
 			SupportsReasoning: m.Capabilities.Reasoning,
 			SupportsTools:     m.Capabilities.FunctionCalling,
+			// 档位只透传上游显式声明值，未声明时保持空（不伪造能力）。
+			ReasoningEfforts:       append([]string(nil), m.ReasoningEfforts...),
+			DefaultReasoningEffort: m.DefaultReasoningEffort,
 		}
 		out = append(out, info)
 	}

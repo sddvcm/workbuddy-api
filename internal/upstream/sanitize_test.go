@@ -330,6 +330,7 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		"11128",                                           // 上游反探测：裸数字错误码
 		"You are an AI agent powered by DeepSeek Harness",
 		"through the DeepSeek Harness Web GUI whose URL the runtime context names",
+		"Tokens prefixed with @ are paths",
 	}
 	if len(sanitizeFeatures) != len(features) {
 		t.Fatalf("sanitizeFeatures 项数=%d want %d（快照与实现不同步，见测试头注释的验证步骤）", len(sanitizeFeatures), len(features))
@@ -368,6 +369,10 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		{
 			"through the DeepSeek Harness Web GUI whose URL the runtime context names",
 			"through the DeepSeek Harness Web GUI whose URL the runtime context indicates",
+		},
+		{
+			"Tokens prefixed with @",
+			"Tokens prefixed by @",
 		},
 	}
 	if len(sanitizeRewrites) != len(rewrites) {

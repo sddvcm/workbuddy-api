@@ -23,8 +23,9 @@ func (g *Gateway) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (g *Gateway) anthropicMessages(w http.ResponseWriter, r *http.Request, body map[string]any) {
+	unifiedSnapshot := g.snapshotUnifiedMode()
 	model := asString(body["model"])
-	resolved, ok := g.resolveModel(w, model, true)
+	resolved, ok := g.resolveUnifiedModelForSnapshot(w, model, true, unifiedSnapshot)
 	if !ok {
 		return
 	}
@@ -33,36 +34,45 @@ func (g *Gateway) anthropicMessages(w http.ResponseWriter, r *http.Request, body
 		body["max_tokens"] = 4096
 	}
 
-	req, err := anthropicToChat(body, resolved, g.maxTokensCap)
+	g.mu.RLock()
+	maxTokensCap := g.maxTokensCap
+	g.mu.RUnlock()
+	req, err := anthropicToChatForMode(body, resolved, maxTokensCap, unifiedSnapshot)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	preserveSessionKeys(body, req)
 	stream := asBool(body["stream"])
 
-	res, err := g.callChat(w, r, req, stream)
+	res, err := g.callChatWithSnapshot(w, r, req, stream, unifiedSnapshot)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+		if unifiedSnapshot {
+			writeAnthropicError(w, http.StatusBadGateway, "api_error", "upstream request could not be completed")
+		} else {
+			writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+		}
 		return
 	}
 
 	if stream {
-		g.streamAnthropic(w, r, res, model, req)
+		g.streamAnthropicWithMode(w, r, res, model, req, unifiedSnapshot)
 		return
 	}
 
+	copyRequestIDHeader(w, res)
 	status, raw, err := readChatResponse(res)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+		writeAnthropicErrorWithRequestID(w, http.StatusBadGateway, "api_error", "upstream response could not be read", requestIDFromHeader(res.Header))
 		return
 	}
 	if status >= 400 {
-		writeUpstreamError(w, status, raw, true)
+		g.writeUpstreamErrorMode(w, status, raw, true, unifiedSnapshot)
 		return
 	}
 	chatResp, err := decodeChatResponse(raw)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+		writeAnthropicErrorWithRequestID(w, http.StatusBadGateway, "api_error", "upstream response could not be parsed", requestIDFromHeader(w.Header()))
 		return
 	}
 	writeJSON(w, http.StatusOK, buildAnthropicMessage(chatResp, model))
@@ -74,6 +84,10 @@ func (g *Gateway) anthropicMessages(w http.ResponseWriter, r *http.Request, body
 
 // anthropicToChat 把 Anthropic Messages 请求体转为 Chat Completions 请求体。
 func anthropicToChat(in map[string]any, resolvedModel string, maxTokensCap int) (chatRequest, error) {
+	return anthropicToChatForMode(in, resolvedModel, maxTokensCap, false)
+}
+
+func anthropicToChatForMode(in map[string]any, resolvedModel string, maxTokensCap int, unifiedSnapshot bool) (chatRequest, error) {
 	out := chatRequest{"model": resolvedModel, "stream": asBool(in["stream"])}
 
 	var msgs []any
@@ -143,12 +157,23 @@ func anthropicToChat(in map[string]any, resolvedModel string, maxTokensCap int) 
 		out["tool_choice"] = tc
 	}
 	// thinking 参数透传：渠道自行决定是否支持（Qoder 用 thinking.type=enabled）
+	thinkingDisabled := false
 	if v, has := in["thinking"]; has && !isEmptyValue(v) {
 		out["thinking"] = v
 		if tm, ok := v.(map[string]any); ok {
-			if strings.EqualFold(asString(tm["type"]), "enabled") {
+			typ := asString(tm["type"])
+			if strings.EqualFold(typ, "disabled") {
+				thinkingDisabled = true
+			} else if strings.EqualFold(typ, "enabled") {
 				out["reasoning_effort"] = "medium" // 渠道按 effort 启用思考时的兜底档位
 			}
+		}
+	}
+	// 统一模式：显式档位优先于 thinking.enabled 的 medium 兜底，交 server 按目标模型目录映射。
+	// thinking.disabled 明确关闭思考时不写入档位，避免触发开启推理。
+	if unifiedSnapshot && !thinkingDisabled {
+		if effort := anthropicExplicitEffort(in); effort != "" {
+			out["reasoning_effort"] = effort
 		}
 	}
 	if md := in["metadata"]; !isEmptyValue(md) {
@@ -164,7 +189,21 @@ func anthropicToChat(in map[string]any, resolvedModel string, maxTokensCap int) 
 			out[k] = n
 		}
 	}
+	preserveSessionKeys(in, out)
 	return out, nil
+}
+
+// anthropicExplicitEffort 提取显式思考档位：output_config.effort 优先于顶层 reasoning_effort。
+func anthropicExplicitEffort(in map[string]any) string {
+	if cfg, ok := in["output_config"].(map[string]any); ok {
+		if s, ok := cfg["effort"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	if s, ok := in["reasoning_effort"].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
 }
 
 // convertAnthropicMessage 转换单条 Anthropic 消息，可能产出多条 Chat 消息：

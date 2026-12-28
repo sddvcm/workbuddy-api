@@ -137,6 +137,32 @@
       <div class="st-block-title">请求日志（最近 15 条）</div>
       <div class="st-scroll st-scroll-4"><table class="st-table st-logs" id="stLogs"></table></div>
     </div>
+    <div class="st-block">
+      <div class="st-block-title">路由与切换日志
+        <span class="st-hint">本地保留 7 天 / 上限 50MB · 点击行展开每次尝试（账号已哈希脱敏）</span>
+      </div>
+      <div class="route-filter-bar">
+        <input id="routeFilterModel" class="input" type="search" placeholder="模型名…" title="按模型名筛选">
+        <select id="routeFilterChannel" class="select" title="任一尝试经过的渠道"><option value="">全部渠道</option></select>
+        <select id="routeFilterFailChannel" class="select" title="指定渠道发生失败（含最终切换成功）"><option value="">失败渠道：全部</option></select>
+        <select id="routeFilterKind" class="select" title="错误分类">
+          <option value="">错误类型：全部</option>
+          <option value="rate_limit">限流 rate_limit</option>
+          <option value="server_error">服务端 server_error</option>
+          <option value="timeout">超时 timeout</option>
+          <option value="stream_error">流内错误 stream_error</option>
+          <option value="auth_error">认证 auth_error</option>
+          <option value="credit_error">欠费 credit_error</option>
+          <option value="content_blocked">拦截 content_blocked</option>
+          <option value="ok">成功 ok</option>
+        </select>
+        <input id="routeFilterSince" class="input" type="date" title="开始日期">
+        <input id="routeFilterUntil" class="input" type="date" title="结束日期">
+        <label class="route-filter-check"><input type="checkbox" id="routeFilterFailedOnly"> 仅最终失败</label>
+        <button class="btn small" id="btnRouteQuery">查询</button>
+      </div>
+      <div class="st-scroll" style="max-height:340px"><table class="st-table st-logs" id="routeLogsTable"></table></div>
+    </div>
     <div class="st-panel">
       <div class="st-sec-head"><span>运行日志</span><span class="st-sec-info">app.log 最近 200 行 · 15s 刷新</span></div>
       <div class="st-logbox" id="stApplog"><div class="st-empty">加载中…</div></div>
@@ -319,6 +345,13 @@
       <!-- 模型路由（cc/codex 映射） -->
       <div class="cfg-section">
         <div class="cfg-heading">模型路由（Claude Code / Codex 映射）</div>
+        <div class="row" style="align-items:center">
+          <label class="lbl wide" for="chkUnifiedModels" title="开启后客户端模型列表只显示去重后的版本名（如 deepseek-v4.1-flash），自动跨渠道均衡与故障切换；关闭恢复原有渠道前缀与映射模式">统一模型目录</label>
+          <label class="switch"><input type="checkbox" id="chkUnifiedModels"><span class="slider"></span></label>
+          <span class="hint" style="margin-left:8px">隐藏渠道与倍率，按版本合并</span>
+        </div>
+        <div class="hint" style="margin-bottom:6px">开启后保存立即生效（客户端需重新拉取模型列表）；带 <code>channel/</code> 前缀的旧模型名仍可调用并只走指定渠道。原映射与默认渠道配置保留。</div>
+        <div id="unifiedConflictBox" class="unified-conflict hidden"></div>
         <div class="row">
           <label class="lbl wide">默认渠道</label>
           <select id="selCh" class="select"></select>

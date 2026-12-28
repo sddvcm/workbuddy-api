@@ -62,7 +62,9 @@ type Router struct {
 	mu      sync.RWMutex
 	entries map[string]entry
 	cfg     Config
+	gcMu    sync.Mutex
 	stop    chan struct{}
+	done    chan struct{}
 }
 
 // New 构建路由器。TTL/GCInterval 非正取默认（30m / 5m）；Available nil 视为空池。
@@ -78,22 +80,21 @@ func New(cfg Config) *Router {
 
 // StartGC 启动后台 GC（幂等）。进程退出时调 StopGC。
 //
-// stop channel 必须在启 goroutine 前捕获到**局部变量**：goroutine 在 select 里
-// 每轮重新求值 r.stop 是无锁读，而 StopGC 持写锁把它置 nil —— 既是数据竞争，
-// 又会在读到 nil 后让该 case 永久阻塞（nil channel 永不就绪），关停彻底失效：
-// goroutine 永不退出，ticker 无限触发 gcOnce。捕获局部变量后 close(stop) 与
-// select 观测的是同一个 channel，StopGC 一定能让 goroutine 退出。
+// stop/done 必须在启 goroutine 前捕获到**局部变量**：避免与后续启停对字段的
+// 写操作产生竞争，也避免读到 nil channel 导致 select 永久阻塞。
 func (r *Router) StartGC() {
-	r.mu.Lock()
+	r.gcMu.Lock()
+	defer r.gcMu.Unlock()
 	if r.stop != nil {
-		r.mu.Unlock()
 		return
 	}
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	r.stop = stop
-	r.mu.Unlock()
+	r.done = done
 
 	go func() {
+		defer close(done)
 		t := time.NewTicker(r.cfg.GCInterval)
 		defer t.Stop()
 		for {
@@ -107,14 +108,22 @@ func (r *Router) StartGC() {
 	}()
 }
 
-// StopGC 停止后台 GC（幂等）。
+// StopGC 停止后台 GC（幂等），返回前保证当前 worker 已完全退出。
+//
+// 只持 gcMu（串行化启停），绝不持 r.mu 等待：worker 退出前可能正阻塞在 gcOnce
+// 的 r.mu 上，持 r.mu 等待会死锁。done 关闭后才释放 gcMu，后续 StartGC 不会与
+// 上一轮尚未退出的 worker 并存。
 func (r *Router) StopGC() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stop != nil {
-		close(r.stop)
-		r.stop = nil
+	r.gcMu.Lock()
+	defer r.gcMu.Unlock()
+	if r.stop == nil {
+		return
 	}
+	stop, done := r.stop, r.done
+	r.stop = nil
+	r.done = nil
+	close(stop)
+	<-done
 }
 
 // Resolve 返回会话 key 在 channel 渠道下应绑定的账号 uid，ok=false 表示无可用账号。

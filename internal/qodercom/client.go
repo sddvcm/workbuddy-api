@@ -8,6 +8,7 @@ package qodercom
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -284,6 +285,11 @@ func (c *Client) streamHTTP() *http.Client {
 // ChatStream 发 chat 请求并返回原始嵌套 SSE body 流（调用方负责 Close）。
 // 非 2xx 时 rc 为 nil、respBody 为上游响应体、err 为 nil；只有传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// body 是 server 侧改写后的 OpenAI 请求；qoder 需要 messages/model/tools/max_tokens。
 	var reqOpenAI struct {
 		Model           string           `json:"model"`
@@ -322,7 +328,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	}
 	encoded := qoderEncode(rawBody)
 	url := c.Gateway + EpChat
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(encoded))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(encoded))
 	if err != nil {
 		return nil, 0, nil, err
 	}

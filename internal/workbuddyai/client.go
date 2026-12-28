@@ -4,6 +4,8 @@ package workbuddyai
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +32,7 @@ type Client struct {
 	// IdleTimeout 聊天 SSE 流中空闲超时（StreamHTTP 无总时长上限，靠本字段兜底
 	// 「上游中途卡死」）。<=0 表示禁用（测试用）。
 	IdleTimeout time.Duration
-	Base       string // 默认 https://www.workbuddy.ai
+	Base        string // 默认 https://www.workbuddy.ai
 }
 
 // New 生产默认。配置连接池减少 TLS 握手。
@@ -51,7 +53,7 @@ func NewWithTimeout(timeout time.Duration) *Client {
 	return &Client{
 		HTTP:        &http.Client{Timeout: timeout, Transport: tr},
 		StreamHTTP:  &http.Client{Transport: tr}, // 共用 Transport（连接池复用），不设 Timeout
-		IdleTimeout: idle.DefaultTimeout,          // 流中空闲监控兜底（见 internal/idle）
+		IdleTimeout: idle.DefaultTimeout,         // 流中空闲监控兜底（见 internal/idle）
 		Base:        WBAIHost,
 	}
 }
@@ -88,6 +90,7 @@ func commonHeaders(req *http.Request) {
 func chatHeaders(req *http.Request, a *auth.Auth) {
 	commonHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
@@ -99,33 +102,52 @@ func chatHeaders(req *http.Request, a *auth.Auth) {
 	} else {
 		req.Header.Set("X-No-Enterprise-Id", "1")
 	}
-	req.Header.Set("X-Domain", wbaiDomain)
+	domain := a.Domain
+	if domain == "" {
+		domain = wbaiDomain
+	}
+	req.Header.Set("X-Domain", domain)
 	injectAttributionWBAI(req)
-	// 会话头族
+	// 会话头族与链路头族：上游按这组头 + UA 校验「官方客户端渠道」（缺失即 400 code=11-128）。
+	uuidHex := newHexIDWBAI()
+	cid := fmt.Sprintf("%s-%s-%s-%s-%s", uuidHex[:8], uuidHex[8:12], uuidHex[12:16], uuidHex[16:20], uuidHex[20:])
 	mid := newMessageIDWBAI()
-	req.Header.Set("X-Conversation-Request-ID", mid)
+	rid := newMessageIDWBAI()
+	traceID := newHexIDWBAI()
+	spanID := traceID[:16]
+	req.Header.Set("X-Conversation-ID", cid)
+	req.Header.Set("X-Conversation-Request-ID", rid)
 	req.Header.Set("X-Conversation-Message-ID", mid)
 	req.Header.Set("X-Request-ID", mid)
-	req.Header.Set("X-Root-Request-ID", mid)
+	req.Header.Set("X-Root-Request-ID", rid)
+	req.Header.Set("X-Trace-ID", traceID)
+	req.Header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
+	req.Header.Set("b3", traceID+"-"+spanID+"-1")
+	req.Header.Set("X-B3-TraceId", traceID)
+	req.Header.Set("X-B3-SpanId", spanID)
+	req.Header.Set("X-B3-Sampled", "1")
 }
 
 func injectAttributionWBAI(req *http.Request) {
+	req.Header.Set("X-Agent-Intent", "craft")
 	req.Header.Set("X-Agent-Purpose", "conversation")
+	req.Header.Set("X-Agent-Type", "main")
 	req.Header.Set("X-IDE-Name", "WorkBuddy")
 	req.Header.Set("X-IDE-Type", "WorkBuddy")
-	req.Header.Set("X-IDE-Version", "5.5.4")
-	req.Header.Set("X-Product", "WorkBuddy")
+	req.Header.Set("X-IDE-Version", chatIDEVersion)
+	req.Header.Set("X-Private-Data", "true")
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-CodeBuddy-Request", "1")
+	req.Header.Set("Accept-Language", "en-US")
 }
 
 func newMessageIDWBAI() string {
 	var b [16]byte
-	n := time.Now().UnixNano()
-	for i := 0; i < 8; i++ {
-		b[i] = byte(n >> (i * 8))
-		b[15-i] = byte(n >> ((7 - i) * 8))
-	}
+	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
+
+func newHexIDWBAI() string { return newMessageIDWBAI() }
 
 // billingHeaders 余额 / 签到接口头。
 func billingHeaders(req *http.Request, a *auth.Auth) {
@@ -248,10 +270,12 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 //
 // 对网关类 5xx（502/503/504）与瞬态传输错误做有限重试（见 retry.go）；
 // 4xx 不重试（风控/余额/参数语义，重试无益）。
+// 仅供旧入口 ChatStream 使用；统一路由使用的 ChatStreamContext 不做内部重试。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	prepared := PrepareBody(body)
+	ctx := context.Background()
 	for attempt := 1; attempt <= retryMaxAttempts; attempt++ {
-		rc, status, respBody, err = c.chatStreamOnce(a, prepared)
+		rc, status, respBody, err = c.chatStreamOnce(ctx, a, prepared)
 		// 成功或 4xx：直接返回，不重试
 		if err == nil && !retryableStatus(status) {
 			return rc, status, respBody, nil
@@ -275,9 +299,22 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	return rc, status, respBody, err
 }
 
+// ChatStreamContext 实现 provider.ContextChatStreamer：严格单次 HTTP 执行（含 ctx 取消），
+// 不做内部重试或退避。非 2xx 原样返回 status/respBody，由外层统一路由结合 max_rotate、
+// retry_policy.retry=false 与日志唯一决定换号或重试，避免发送后断线等场景被静默重发。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	return c.chatStreamOnce(ctx, a, PrepareBody(body))
+}
+
 // chatStreamOnce 单次对话请求（不做重试）。
-func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	req, err := http.NewRequest(http.MethodPost, c.base()+EpChat, bytes.NewReader(prepared))
+func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, prepared []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base()+EpChat, bytes.NewReader(prepared))
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -318,11 +355,14 @@ func (c *Client) chatStreamOnce(a *auth.Auth, prepared []byte) (rc io.ReadCloser
 func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 	raws, err := c.fetchCatalog(a)
 	if err != nil {
-		return nil, err
-	}
-	// v3 增强：补 v2 缺失的模型、以 v3 的能力/容量字段修正重复项。
-	// v3 里的模型也要过 brokenModels/disabled 过滤（同一套口径）。
-	if v3, verr := c.fetchV3Catalog(a); verr == nil {
+		// v2/console 目录均失败时回退 /v3/config 全量模型面（实测可用），
+		// 避免上游下线某一路径导致整组模型消失。
+		v3, verr := c.fetchV3Catalog(a)
+		if verr != nil {
+			return nil, err
+		}
+		raws = v3
+	} else if v3, verr := c.fetchV3Catalog(a); verr == nil {
 		raws, _ = mergeV3(raws, v3)
 	}
 	seen := make(map[string]bool, len(raws)+len(extraModels))
@@ -343,6 +383,9 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 			SupportsImages:    m.imageOK(),
 			SupportsReasoning: m.SupportsReasoning,
 			SupportsTools:     m.SupportsToolCall,
+			// 思考档位：上游声明什么就透传什么
+			ReasoningEfforts:       m.Reasoning.SupportedEfforts,
+			DefaultReasoningEffort: m.Reasoning.DefaultEffort,
 		})
 	}
 	// 硬编码补入目录外可用模型
@@ -369,12 +412,14 @@ func (c *Client) FetchModels(a *auth.Auth) ([]provider.ModelInfo, error) {
 // minimax-m3）上游确实无费率数据，继续由面板显示 unknown——不编数据。
 func (c *Client) FetchModelPricing(a *auth.Auth) ([]provider.ModelPricing, error) {
 	raws, err := c.fetchCatalog(a)
-	if err != nil {
-		return nil, err
-	}
-	// v3 倍率并入（同 id 时 v3 非空优先，v3 独有模型直接新增）
 	var v3Rates map[string]string
-	if v3, verr := c.fetchV3Catalog(a); verr == nil {
+	if err != nil {
+		v3, verr := c.fetchV3Catalog(a)
+		if verr != nil {
+			return nil, err
+		}
+		raws = v3
+	} else if v3, verr := c.fetchV3Catalog(a); verr == nil {
 		raws, v3Rates = mergeV3(raws, v3)
 	}
 	// 促销折扣（modelPromotions）优先：discount.factor==0 表示当前免费。

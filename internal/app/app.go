@@ -99,6 +99,11 @@ type App struct {
 	httpSrv    *http.Server
 	listenAddr string // 当前监听地址；同地址重复 serve 直接复用，避免自撞端口
 
+	// compatSaveMu 串行化 compat 配置的「落盘 → 提交内存 → handler/回调热更」全过程。
+	// 若只锁 a.mu，A 写内存解锁后 B 先跑完回调，会出现 handler/外层路由停留在 A 的旧值
+	// 而内存已是 B 的回退错乱；持有本锁期间不持有 a.mu 调用外部回调，避免死锁。
+	compatSaveMu sync.Mutex
+
 	muLogin      sync.Mutex
 	loginBusy    bool
 	loginCtx     context.Context
@@ -120,11 +125,16 @@ type App struct {
 	// auth 管理面板会话（cookie）；详见 session.go
 	auth *authState
 
-	logFile *os.File
+	closeOnce sync.Once
+	logMu     sync.Mutex // 保护 logFile 的读写与关闭
+	logFile   *os.File
 
 	// compatSyncer 面板保存 compat 后同步给外层兼容层（热更新路由表）。
 	// 由 main.go 注入；nil 时仅写配置不热更（下次启动生效）。
 	compatSyncer func(defaultChannel string, maxTokensCap int, modelMap map[string]string)
+
+	// unifiedSyncer 面板保存 compat.unified_models 后热更新外层兼容层的统一开关。
+	unifiedSyncer func(enabled bool)
 
 	// proxySyncer 面板保存 proxies 后重新套各渠道 HTTP client（热更新代理）。
 	// 由 main.go 注入；nil 时仅写配置不热更。
@@ -188,6 +198,9 @@ func New(opts Options) (*App, error) {
 	} else {
 		log.Printf("stats init failed（运行统计不可用）: %v", err)
 	}
+	if a.handler != nil {
+		a.syncUnifiedModels(a.cfg.Compat.UnifiedModels)
+	}
 
 	// 日志文件 data/app.log
 	logFP := filepath.Join(filepath.Dir(opts.Config.StateFile), "app.log")
@@ -227,35 +240,39 @@ func (a *App) healRaccoonProtocol() {
 	_ = raccoon.ClearCallback(dir)
 }
 
-// Close 关闭日志文件。
+// Close 释放后台任务与日志句柄（幂等，可被 /api/quit 与测试 Cleanup 并发调用）。
 func (a *App) Close() {
-	// 停 ledger 自动落盘并冲刷句柄（丢最后几秒流水可接受，但不能一直丢）
-	if a.ledgerStop != nil {
-		select {
-		case <-a.ledgerStop:
-		default:
-			close(a.ledgerStop)
+	a.closeOnce.Do(func() {
+		// 停 ledger 自动落盘并冲刷句柄（丢最后几秒流水可接受，但不能一直丢）
+		if a.ledgerStop != nil {
+			select {
+			case <-a.ledgerStop:
+			default:
+				close(a.ledgerStop)
+			}
 		}
-	}
-	if a.ledger != nil {
-		a.ledger.Close()
-	}
-	// 停统计引擎并同步冲刷：RunFlusher 的 stop 分支是异步收尾，
-	// 进程退出路径必须 FlushNow 兜底（os.Exit 抢跑会丢最后几秒快照）
-	if a.statsStop != nil {
-		select {
-		case <-a.statsStop:
-		default:
-			close(a.statsStop)
+		if a.ledger != nil {
+			a.ledger.Close()
 		}
-	}
-	if a.stats != nil {
-		a.stats.FlushNow()
-	}
-	if a.logFile != nil {
-		_ = a.logFile.Close()
-		a.logFile = nil
-	}
+		// 停统计引擎并同步冲刷：RunFlusher 的 stop 分支是异步收尾，
+		// 进程退出路径必须 FlushNow 兜底（os.Exit 抢跑会丢最后几秒快照）
+		if a.statsStop != nil {
+			select {
+			case <-a.statsStop:
+			default:
+				close(a.statsStop)
+			}
+		}
+		if a.stats != nil {
+			a.stats.FlushNow()
+		}
+		a.logMu.Lock()
+		defer a.logMu.Unlock()
+		if a.logFile != nil {
+			_ = a.logFile.Close()
+			a.logFile = nil
+		}
+	})
 }
 
 // Ledger 返回流水记账器（未启用时 nil；供 main 装配传给 server handler）。
@@ -384,9 +401,17 @@ func (a *App) nextFire() time.Time {
 
 // SetHandler 注入内层 HTTP handler（在 HandleAPI 注册后调用）。
 func (a *App) SetHandler(h *server.Handler) {
+	a.compatSaveMu.Lock()
+	defer a.compatSaveMu.Unlock()
+	a.mu.Lock()
 	a.handler = h
 	if a.httpRoot == nil {
 		a.httpRoot = h
+	}
+	u := a.cfg.Compat.UnifiedModels
+	a.mu.Unlock()
+	if h != nil {
+		h.SetUnifiedModels(u)
 	}
 }
 
@@ -1786,42 +1811,88 @@ func (a *App) ServerRunning() bool {
 
 // SetCompat 保存模型名路由配置（compat 段）并写回 config.json。
 func (a *App) SetCompat(defaultChannel string, maxTokensCap int, modelMap map[string]string) error {
+	_, err := a.SetCompatWithUnified(defaultChannel, maxTokensCap, modelMap, nil)
+	return err
+}
+
+// SetCompatWithUnified 保存模型路由配置；unifiedModels 为 nil 时保持原开关不变
+// （兼容旧前端/旧调用方不传该字段的请求）。返回本次提交后的开关值。
+func (a *App) SetCompatWithUnified(defaultChannel string, maxTokensCap int, modelMap map[string]string, unifiedModels *bool) (bool, error) {
+	a.compatSaveMu.Lock()
+	defer a.compatSaveMu.Unlock()
+
 	if modelMap == nil {
 		modelMap = map[string]string{}
 	}
-	for _, v := range modelMap {
+	// 拷贝调用方 map，避免回调或后续外部修改与内部读取共享底层 map。
+	cleanMap := make(map[string]string, len(modelMap))
+	for k, v := range modelMap {
 		if strings.TrimSpace(v) == "" {
-			return fmt.Errorf("model_map 的值不能为空（应为 channel/model）")
+			return false, fmt.Errorf("model_map 的值不能为空（应为 channel/model）")
 		}
 		if strings.Index(v, "/") <= 0 {
-			return fmt.Errorf("model_map 值 %q 需为 channel/model 形式", v)
+			return false, fmt.Errorf("model_map 值 %q 需为 channel/model 形式", v)
 		}
+		cleanMap[k] = v
 	}
 	a.mu.Lock()
-	a.cfg.Compat.DefaultChannel = defaultChannel
-	a.cfg.Compat.MaxTokensCap = maxTokensCap
-	a.cfg.Compat.ModelMap = modelMap
-	err := config.Save(a.cfg, a.cfgPath)
+	// 先在副本上改并落盘，成功后再提交到内存并触发热更新；
+	// 避免 config.Save 失败时内存配置已变、下游 handler 未同步的「半切换」。
+	nextCfg := *a.cfg
+	nextCfg.Compat.ModelMap = cleanMap
+	nextCfg.Compat.DefaultChannel = defaultChannel
+	nextCfg.Compat.MaxTokensCap = maxTokensCap
+	if unifiedModels != nil {
+		nextCfg.Compat.UnifiedModels = *unifiedModels
+	}
+	if err := config.Save(&nextCfg, a.cfgPath); err != nil {
+		a.mu.Unlock()
+		return false, err
+	}
+	a.cfg.Compat.DefaultChannel = nextCfg.Compat.DefaultChannel
+	a.cfg.Compat.MaxTokensCap = nextCfg.Compat.MaxTokensCap
+	a.cfg.Compat.ModelMap = nextCfg.Compat.ModelMap
+	a.cfg.Compat.UnifiedModels = nextCfg.Compat.UnifiedModels
+	unifiedNow := nextCfg.Compat.UnifiedModels
+	h := a.handler
+	compatSyncer := a.compatSyncer
+	unifiedSyncer := a.unifiedSyncer
 	a.mu.Unlock()
-	if err != nil {
-		return err
+	if h != nil {
+		h.SetUnifiedModels(unifiedNow)
 	}
 	// 热更新外层兼容层的路由表：不同步的话新映射要重启才生效。
-	if a.compatSyncer != nil {
-		a.compatSyncer(defaultChannel, maxTokensCap, modelMap)
+	if compatSyncer != nil {
+		compatSyncer(defaultChannel, maxTokensCap, cleanMap)
 	}
-	log.Printf("模型名路由配置已更新：default_channel=%q max_tokens_cap=%d model_map=%d 条",
-		defaultChannel, maxTokensCap, len(modelMap))
-	return nil
+	if unifiedSyncer != nil {
+		unifiedSyncer(unifiedNow)
+	}
+	log.Printf("模型名路由配置已更新：default_channel=%q max_tokens_cap=%d unified_models=%t model_map=%d 条",
+		defaultChannel, maxTokensCap, unifiedNow, len(cleanMap))
+	return unifiedNow, nil
 }
 
 // SetCompatSyncer 注入 compat 热更新回调（由 main.go 注入，指向 gateway.SetCompat）。
 func (a *App) SetCompatSyncer(fn func(defaultChannel string, maxTokensCap int, modelMap map[string]string)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.compatSyncer = fn
 }
 
+// SetUnifiedModelsSyncer 注入外层兼容层（gateway）的统一模式热更新回调（可选）。
+func (a *App) SetUnifiedModelsSyncer(fn func(bool)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.unifiedSyncer = fn
+}
+
 // SetProxySyncer 注入代理热更新回调（由 main.go 注入：重新套各渠道 HTTP client）。
-func (a *App) SetProxySyncer(fn func(proxies map[string]string)) { a.proxySyncer = fn }
+func (a *App) SetProxySyncer(fn func(proxies map[string]string)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.proxySyncer = fn
+}
 
 // maskKey 脱敏 API key：保留前 5 后 4，中间以 … 代替；空串原样返回。
 func maskKey(key string) string {
@@ -1861,12 +1932,13 @@ func (a *App) SetProxies(proxies map[string]string) error {
 	a.mu.Lock()
 	a.cfg.Proxies = clean
 	err := config.Save(a.cfg, a.cfgPath)
+	proxySyncer := a.proxySyncer
 	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if a.proxySyncer != nil {
-		a.proxySyncer(clean)
+	if proxySyncer != nil {
+		proxySyncer(clean)
 	}
 	if len(clean) == 0 {
 		log.Printf("上游代理已清空（全部直连）")
@@ -2019,8 +2091,10 @@ type State struct {
 	Compat struct {
 		DefaultChannel string            `json:"default_channel"`
 		MaxTokensCap   int               `json:"max_tokens_cap"`
+		UnifiedModels  bool              `json:"unified_models"`
 		ModelMap       map[string]string `json:"model_map"`
-		Channels       []string          `json:"channels"` // 可用渠道列表（供 UI 下拉）
+		Channels       []string          `json:"channels"`            // 可用渠道列表（供 UI 下拉）
+		Conflicts      []string          `json:"conflicts,omitempty"` // 与默认渠道/映射表的同名冲突提示
 	} `json:"compat"`
 
 	// Proxies 单渠道上游代理（只读，保存走 POST /api/config/proxies）。
@@ -2037,8 +2111,25 @@ type State struct {
 
 // GetState 返回面板初始数据。
 func (a *App) GetState() State {
+	// 锁内一次性取齐配置与运行时快照：ModelMap 深拷贝后只读，
+	// 解锁后不再读取任何 a.cfg 字段，避免与 SetCompatWithUnified 等写操作竞争。
 	a.mu.Lock()
 	pass, listen := a.cfg.AdminPass, a.cfg.Listen
+	apiKey := a.cfg.APIKey
+	expiringDur := a.cfg.ExpiringThresholdDur
+	strategy := a.cfg.Strategy
+	compatDefault := a.cfg.Compat.DefaultChannel
+	compatMaxTok := a.cfg.Compat.MaxTokensCap
+	compatUnified := a.cfg.Compat.UnifiedModels
+	modelMap := make(map[string]string, len(a.cfg.Compat.ModelMap))
+	for k, v := range a.cfg.Compat.ModelMap {
+		modelMap[k] = v
+	}
+	proxies := make(map[string]string, len(a.cfg.Proxies))
+	for k, v := range a.cfg.Proxies {
+		proxies[k] = v
+	}
+	h := a.handler
 	a.mu.Unlock()
 	authOn := strings.TrimSpace(pass) != ""
 	brief := passBrief(pass)
@@ -2051,7 +2142,7 @@ func (a *App) GetState() State {
 		KeepaliveHours: a.keepaliveHours(),
 		ListenHost:     listen.Host,
 		ListenPort:     listen.Port,
-		APIKey:         a.cfg.APIKey,
+		APIKey:         apiKey,
 		AdminPassSet:   authOn,
 		AuthEnabled:    authOn,
 		AuthSession:    session,
@@ -2063,27 +2154,23 @@ func (a *App) GetState() State {
 		Autostart:      a.AutostartEnabled(),
 		Running:        a.ServerRunning(),
 		LanIP:          lanIP(),
-		ExpiringDays:   int(a.cfg.ExpiringThresholdDur / (24 * time.Hour)),
+		ExpiringDays:   int(expiringDur / (24 * time.Hour)),
 	}
-	cur, _ := pool.ParseStrategy(a.cfg.Strategy)
+	cur, _ := pool.ParseStrategy(strategy)
 	st.Strategy = string(cur)
 	st.StrategyLabel = cur.Label()
 	st.StrategyDesc = cur.Desc()
 	st.StrategyOptions = strategyOptions()
-	st.Compat.DefaultChannel = a.cfg.Compat.DefaultChannel
-	st.Compat.MaxTokensCap = a.cfg.Compat.MaxTokensCap
-	st.Compat.ModelMap = a.cfg.Compat.ModelMap
-	if st.Compat.ModelMap == nil {
-		st.Compat.ModelMap = map[string]string{}
-	}
+	st.Compat.DefaultChannel = compatDefault
+	st.Compat.MaxTokensCap = compatMaxTok
+	st.Compat.UnifiedModels = compatUnified
+	st.Compat.ModelMap = modelMap
 	for k := range a.runtimes {
 		st.Compat.Channels = append(st.Compat.Channels, k.String())
 	}
 	sort.Strings(st.Compat.Channels)
-	st.Proxies = map[string]string{}
-	for k, v := range a.cfg.Proxies {
-		st.Proxies[k] = v
-	}
+	st.Compat.Conflicts = a.unifiedMapConflictsWith(h, compatUnified, compatDefault, modelMap)
+	st.Proxies = proxies
 	st.Accounts = a.accountViews()
 	st.Growth = a.GrowthConfig()
 	st.GrowthSupported = a.GrowthSupported()
@@ -2478,14 +2565,20 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		var req struct {
 			DefaultChannel string            `json:"default_channel"`
 			MaxTokensCap   int               `json:"max_tokens_cap"`
+			UnifiedModels  *bool             `json:"unified_models"`
 			ModelMap       map[string]string `json:"model_map"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := a.SetCompat(req.DefaultChannel, req.MaxTokensCap, req.ModelMap); err != nil {
+		uOn, err := a.SetCompatWithUnified(req.DefaultChannel, req.MaxTokensCap, req.ModelMap, req.UnifiedModels)
+		if err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		resp := map[string]any{"ok": true, "unified_models": uOn}
+		if warns := a.unifiedMapConflicts(req.DefaultChannel, req.ModelMap); len(warns) > 0 {
+			resp["warnings"] = warns
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("POST /api/config/proxies", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -2558,6 +2651,8 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 	})
 	// 一键写入 WorkBuddy 自定义模型清单（预览 + 确认写入两步，见 workbuddy_models_json_api.go）
 	a.registerModelsJSONRoutes(mux)
+	// 统一模型/路由尝试日志管理接口
+	a.registerUnifiedAdminRoutes(mux)
 	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
 		if a.ledger == nil {
 			writeJSON(w, http.StatusOK, map[string]any{"disabled": true})
@@ -2675,6 +2770,8 @@ type feesChannel struct {
 // feesModelRow 一行模型：来自渠道 models 列表，尽可能配上费率。
 type feesModelRow struct {
 	Model string `json:"model"`
+	// PublicID 是与统一模型目录同源的公开版本名；原始 Model 保留用于展示、定价匹配和旧模式复制。
+	PublicID string `json:"public_id"`
 	// Priced 表示上游费率接口对该模型返回了可用的倍率值。
 	// 注意：credits 字段缺失（如 CN 的 auto 调度器）也算未定价，
 	// 不能把「缺字段解析出的 0」当成免费。
@@ -2727,6 +2824,7 @@ func buildFeesChannels(modelsByKind map[provider.Kind][]provider.ModelInfo,
 		for _, mi := range infos {
 			row := feesModelRow{
 				Model:         mi.ID,
+				PublicID:      server.PublicModelID(k, mi.ID),
 				ContextWindow: mi.ContextWindow,
 				MaxTokens:     mi.MaxTokens,
 				// 仅上游接口返回的上下文可信；硬编码估算值不展示数字。
@@ -2793,6 +2891,7 @@ func (a *App) FeesInfo() map[string]any {
 	cached := a.pricingCache
 	errMsg := a.pricingErr
 	stale := time.Since(a.pricingFetched) > time.Hour
+	cachedAt := a.pricingFetched.Format("01-02 15:04")
 	a.pricingMu.Unlock()
 
 	// 缓存过期时后台静默刷新
@@ -2819,14 +2918,16 @@ func (a *App) FeesInfo() map[string]any {
 
 	// 展示顺序固定（见 feeChannelOrder；旧 Qoder 跳过）
 	channels := buildFeesChannels(modelsByKind, cached, feeChannelOrder)
+	unifiedOn := a.unifiedEnabledNow()
 
 	result := map[string]any{
-		"note":       "本表以各渠道实际可用模型列表为准；倍率为空的模型表示上游未返回定价（未知）。",
-		"channels":   channels,
-		"disclaimer": "本工具仅聚合转发，不参与定价；渠道费率以各上游官方页面为准。",
+		"note":           "本表以各渠道实际可用模型列表为准；倍率为空的模型表示上游未返回定价（未知）。",
+		"channels":       channels,
+		"disclaimer":     "本工具仅聚合转发，不参与定价；渠道费率以各上游官方页面为准。",
+		"unified_models": unifiedOn,
 	}
 	if len(cached) > 0 {
-		result["cached_at"] = a.pricingFetched.Format("01-02 15:04")
+		result["cached_at"] = cachedAt
 	}
 	if errMsg != "" {
 		result["error"] = errMsg
@@ -2967,9 +3068,11 @@ func (a *App) savePricingCache() {
 type logWriter struct{ app *App }
 
 func (w *logWriter) Write(p []byte) (int, error) {
+	w.app.logMu.Lock()
 	if w.app.logFile != nil {
 		_, _ = w.app.logFile.Write(p)
 	}
+	w.app.logMu.Unlock()
 	// 运行统计：签到事件实时喂入（log 库单次 Write 即完整一行；非事件行
 	// 只做至多 5 个锚定正则匹配即跳过，开销可忽略。与启动时的全量
 	// RescanEventLog 按 uid|day 幂等去重，不会双计）

@@ -14,12 +14,20 @@ import "workbuddy-api/internal/provider"
 const (
 	WBAIHost = "https://www.workbuddy.ai"
 
-	clientUA   = "CLI/2.63.2 CodeBuddy/2.63.2"
+	// chatClientUA / chatIDEVersion 对齐国际版官方桌面端 5.8.4 出站身份。
+	// 上游渠道校验会检查 UA 与会话/归因头族：旧的 CLI/2.63.2 + IDE 5.5.4 组合
+	// 会被判为「未通过渠道校验」（HTTP 400 code=11-128 request illegal）。
+	chatClientUA   = "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0"
+	chatIDEVersion = "5.8.4"
+
+	clientUA   = chatClientUA
 	originRef  = WBAIHost
 	wbaiDomain = "www.workbuddy.ai"
 
 	// EpCatalog 模型目录（国际版专用路径）。
 	EpCatalog = "/v2/enterprises/personal/models"
+	// EpCatalogConsole 模型目录 /console 回退路径（上游下线 /v2/enterprises/... 后实测可用）。
+	EpCatalogConsole = "/console/enterprises/personal/models"
 	// EpCatalogV3 模型目录 v3 端点（2026-09-28 实测国际版可用）。
 	// 与 v2 差异：全量模型面（22 个 vs cli 面 18 个），extraModels 里的
 	// deepseek-v4.1-flash/gpt-6-astra/kimi-k2.8-preview 只在这里有 credits。

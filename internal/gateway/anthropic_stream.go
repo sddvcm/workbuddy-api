@@ -27,11 +27,20 @@ import (
 
 // streamAnthropic 把内层 Chat SSE 转成 Anthropic SSE 写回客户端。
 func (g *Gateway) streamAnthropic(w http.ResponseWriter, r *http.Request, res *innerResult, clientModel string, req chatRequest) {
+	g.streamAnthropicWithMode(w, r, res, clientModel, req, g.isUnifiedMode())
+}
+
+func (g *Gateway) streamAnthropicWithMode(w http.ResponseWriter, r *http.Request, res *innerResult, clientModel string, req chatRequest, unifiedMode bool) {
 	defer res.Close()
+	reqID := requestIDFromHeader(res.Header)
+	if reqID != "" && w.Header().Get("X-Request-ID") == "" {
+		w.Header().Set("X-Request-ID", reqID)
+	}
 
 	if res.Status >= 400 {
+		copyRequestIDHeader(w, res)
 		raw, _ := res.ReadAll()
-		writeUpstreamError(w, res.Status, raw, true)
+		g.writeUpstreamErrorMode(w, res.Status, raw, true, unifiedMode)
 		return
 	}
 
@@ -180,13 +189,25 @@ func (g *Gateway) streamAnthropic(w http.ResponseWriter, r *http.Request, res *i
 		if streamErrKind(err) == streamErrRateLimit {
 			errType = "rate_limit_error" // 限流语义对等的枚举值
 		}
-		_ = emit("error", map[string]any{
+		errMsg := err.Error()
+		if unifiedMode {
+			errMsg = "upstream stream interrupted"
+			if streamErrKind(err) == streamErrRateLimit {
+				errMsg = "rate limit exceeded"
+			}
+		}
+		errPayload := map[string]any{
 			"type": "error",
 			"error": map[string]any{
 				"type":    errType,
-				"message": err.Error(),
+				"message": errMsg,
 			},
-		})
+		}
+		if unifiedMode && reqID != "" {
+			errPayload["request_id"] = reqID
+			errPayload["error"].(map[string]any)["request_id"] = reqID
+		}
+		_ = emit("error", errPayload)
 		return
 	}
 

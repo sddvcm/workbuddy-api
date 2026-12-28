@@ -4,6 +4,7 @@ package server
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"workbuddy-api/internal/provider"
@@ -75,5 +76,38 @@ func TestModelEntryTextOnly(t *testing.T) {
 	}
 	if _, has := entry["max_output_tokens"]; has {
 		t.Error("MaxTokens 为 0 时不应输出 max_output_tokens")
+	}
+}
+
+// TestModelEntryReasoningEfforts 上游声明了思考档位时原样透传（保序）。
+func TestModelEntryReasoningEfforts(t *testing.T) {
+	mi := provider.ModelInfo{
+		ID: "glm-5.3-flash", SupportsReasoning: true,
+		ReasoningEfforts: []string{"low", "high", "max"}, DefaultReasoningEffort: "high",
+	}
+	raw, err := json.Marshal((&Handler{}).buildModelEntry(provider.WorkBuddy, mi))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Supports bool     `json:"supports_reasoning"`
+		Efforts  []string `json:"reasoning_supported_efforts"`
+		Default  string   `json:"reasoning_default_effort"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Supports || !slices.Equal(got.Efforts, mi.ReasoningEfforts) || got.Default != "high" {
+		t.Errorf("思考档位未透传：%s", raw)
+	}
+}
+
+// TestModelEntryOmitsUndeclaredReasoning 上游未声明时不输出字段，不猜测档位。
+func TestModelEntryOmitsUndeclaredReasoning(t *testing.T) {
+	entry := (&Handler{}).buildModelEntry(provider.WorkBuddy, provider.ModelInfo{ID: "m"})
+	for _, k := range []string{"supports_reasoning", "reasoning_supported_efforts", "reasoning_default_effort"} {
+		if v, has := entry[k]; has {
+			t.Errorf("未声明时不应输出 %q，得到 %v", k, v)
+		}
 	}
 }

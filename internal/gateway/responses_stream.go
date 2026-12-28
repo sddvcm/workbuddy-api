@@ -32,12 +32,21 @@ import (
 
 // streamResponses 把内层 Chat SSE 转成 Responses SSE 写回客户端。
 func (g *Gateway) streamResponses(w http.ResponseWriter, r *http.Request, res *innerResult, clientModel string, req chatRequest) {
+	g.streamResponsesWithMode(w, r, res, clientModel, req, g.isUnifiedMode())
+}
+
+func (g *Gateway) streamResponsesWithMode(w http.ResponseWriter, r *http.Request, res *innerResult, clientModel string, req chatRequest, unifiedMode bool) {
 	defer res.Close()
+	reqID := requestIDFromHeader(res.Header)
+	if reqID != "" && w.Header().Get("X-Request-ID") == "" {
+		w.Header().Set("X-Request-ID", reqID)
+	}
 
 	// 内层已回错误状态：按 JSON 错误体返回，而非 SSE（客户端无需处理流内错误）
 	if res.Status >= 400 {
+		copyRequestIDHeader(w, res)
 		raw, _ := res.ReadAll()
-		writeUpstreamError(w, res.Status, raw, false)
+		g.writeUpstreamErrorMode(w, res.Status, raw, false, unifiedMode)
 		return
 	}
 
@@ -148,10 +157,21 @@ func (g *Gateway) streamResponses(w http.ResponseWriter, r *http.Request, res *i
 			if freeCode == "" {
 				freeCode = "stream_error"
 			}
-			_ = emit("error", map[string]any{
-				"type": "error", "code": freeCode, "message": err.Error(),
+			errMsg := err.Error()
+			if unifiedMode {
+				errMsg = "upstream stream interrupted"
+				if streamErrKind(err) == streamErrRateLimit {
+					errMsg = "rate limit exceeded"
+				}
+			}
+			errEvent := map[string]any{
+				"type": "error", "code": freeCode, "message": errMsg,
 				"sequence_number": seq,
-			})
+			}
+			if unifiedMode && reqID != "" {
+				errEvent["request_id"] = reqID
+			}
+			_ = emit("error", errEvent)
 			// 失败终态：响应式 API 的规范做法是 response.failed，
 			// **不补 response.completed、不补 [DONE]**——否则客户端把失败的流
 			// 当成功收尾（半截内容视为完整回答），正是流内错误要消灭的症状。
@@ -166,7 +186,10 @@ func (g *Gateway) streamResponses(w http.ResponseWriter, r *http.Request, res *i
 			failedResp := map[string]any{
 				"id": respID, "object": "response", "created_at": createdAt,
 				"model": clientModel, "status": "failed", "output": []any{},
-				"error": map[string]any{"code": errCode, "message": err.Error()},
+				"error": map[string]any{"code": errCode, "message": errMsg},
+			}
+			if unifiedMode && reqID != "" {
+				failedResp["error"].(map[string]any)["request_id"] = reqID
 			}
 			_ = emit("response.failed", map[string]any{"type": "response.failed", "response": failedResp})
 			flush()

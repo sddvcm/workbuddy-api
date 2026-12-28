@@ -255,9 +255,11 @@ type Stats struct {
 	models    map[string]*modelEntry
 	milestone int
 
-	toasts []Toast
-	seq    int64
-	ring   []ReqRow
+	toasts  []Toast
+	seq     int64
+	ring    []ReqRow
+	routeMu sync.Mutex
+	routes  *routeStore
 
 	// 签到日志解析健康度（纯内存、不落盘）：形状像签到结果却无一命中严格正则
 	// = 日志文案已变、收入统计归零，边沿告警（见 events.go noteEventScan）。

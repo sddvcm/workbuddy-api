@@ -521,6 +521,10 @@ func main() {
 	if err != nil {
 		fatal("embed web: %v", err)
 	}
+	upstreamTimeoutSec := cfg.Upstream.TimeoutSeconds
+	if upstreamTimeoutSec <= 0 {
+		upstreamTimeoutSec = 120
+	}
 	inner := server.NewHandler(server.Config{
 		Runtimes:  runtimes,
 		APIKey:    cfg.APIKey,
@@ -538,10 +542,12 @@ func main() {
 		ErrThreshold:      cfg.Cooldown.ErrThresh,
 		ErrCooldown:       cfg.ErrCooldownDur,
 		MaxRotate:         cfg.MaxRotate,
+		UpstreamTimeout:   time.Duration(upstreamTimeoutSec) * time.Second,
 		// 入站请求体上限（0 = 默认 128MiB，见 server.DefaultMaxRequestBody）。
 		MaxRequestBody: int64(cfg.Server.MaxRequestBodyMB) << 20,
 		WebUI:          sub,
 		AttachAPI:      appInst.HandleAPI,
+		UnifiedModels:  cfg.Compat.UnifiedModels,
 	})
 
 	// 两层结构：外层兼容层只接管三个新端点，其余（含 /v1/chat/completions、Web UI、
@@ -565,6 +571,11 @@ func main() {
 	appInst.SetCompatSyncer(func(defaultChannel string, maxTokensCap int, modelMap map[string]string) {
 		compat.SetCompat(defaultChannel, maxTokensCap, modelMap, channels)
 	})
+	// 面板切换统一模型目录开关时同步内层（app.SetHandler 已同步初始状态，此处覆盖热更新）。
+	appInst.SetUnifiedModelsSyncer(func(enabled bool) {
+		inner.SetUnifiedModels(enabled)
+	})
+	inner.SetUnifiedModels(cfg.Compat.UnifiedModels)
 	// 面板保存代理配置时热更新各渠道 HTTP client（重建 Transport，无需重启）
 	appInst.SetProxySyncer(func(proxies map[string]string) {
 		next := *cfg
