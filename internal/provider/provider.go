@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,6 +200,14 @@ type Upstream interface {
 	// 上游未返回 usage 时为 nil（调用方记 0 token + 请求数）。
 	Stream(w http.ResponseWriter, r io.Reader, model string) (map[string]any, error)
 	Aggregate(r io.Reader, model string) (map[string]any, error)
+}
+
+// ContextChatStreamer 是可选的带 context 对话流能力。
+// 实现方必须把 ctx 传入底层 HTTP 请求（含响应体读取），使调用方的取消或总超时
+// 能中断上游请求；未实现本接口的旧上游仍由调用方回退到 Upstream.ChatStream，
+// 保持向后兼容。
+type ContextChatStreamer interface {
+	ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error)
 }
 
 // StreamErrorClassifier 由「流内业务错误可分类」的渠道实现（当前 traework 的

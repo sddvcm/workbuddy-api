@@ -200,8 +200,11 @@ type glmCogview struct {
 
 // ChatStream 把客户端 OpenAI 请求转成清言格式并转发，返回上游 SSE 流。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
-	ctx := context.Background()
+	return c.ChatStreamContext(context.Background(), a, body)
+}
 
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
 	token, err := c.acquireToken(ctx, a)
 	if err != nil {
 		return nil, 0, nil, err

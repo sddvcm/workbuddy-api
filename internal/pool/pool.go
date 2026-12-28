@@ -53,15 +53,19 @@ type Status struct {
 	// CreditsStale 标记余额口径不可信：state 文件是旧版本格式（无 unusable 字段）
 	// 或尚未完成首次成功刷新。UI 应显示「待刷新」而非把旧值/0 当真值。
 	// 自动刷新循环首次成功写入后即清除。
-	CreditsStale   bool      `json:"credits_stale,omitempty"`
-	Cooling        bool      `json:"cooling"`
-	Until          time.Time `json:"until,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	Disabled       bool      `json:"disabled"`
-	ErrCount       int       `json:"err_count,omitempty"`
-	LastCheckinOK  bool      `json:"last_checkin_ok,omitempty"`
-	LastCheckinAt  time.Time `json:"last_checkin_at,omitempty"`
-	LastCheckinMsg string    `json:"last_checkin_msg,omitempty"`
+	CreditsStale bool `json:"credits_stale,omitempty"`
+	// CreditsUpdatedAt 最近一次成功写入可用余额的时刻（周期/手动刷新与签到后
+	// ReenableIfCredits 都会更新）。零值表示从未成功读取过余额，供统一路由判断
+	// 余额新鲜度，避免把过旧快照或未刷新的 0 当成真实零余额。
+	CreditsUpdatedAt time.Time `json:"credits_updated_at,omitempty"`
+	Cooling          bool      `json:"cooling"`
+	Until            time.Time `json:"until,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+	Disabled         bool      `json:"disabled"`
+	ErrCount         int       `json:"err_count,omitempty"`
+	LastCheckinOK    bool      `json:"last_checkin_ok,omitempty"`
+	LastCheckinAt    time.Time `json:"last_checkin_at,omitempty"`
+	LastCheckinMsg   string    `json:"last_checkin_msg,omitempty"`
 	// ModelCooling 账号在个别模型上的独立冷却（429/6004 按模型限，账号整体仍可用）。
 	// 仅包含仍处于未来的条目；空 = 无模型级冷却。供路由过滤与面板展示。
 	ModelCooling map[string]time.Time `json:"model_cooling,omitempty"`
@@ -76,11 +80,12 @@ type entry struct {
 	unusable int64
 	// creditsStale 余额口径不可信（旧版 state 或从未成功刷新过）。
 	// 仅影响面板展示，不参与 Pick() 路由。
-	creditsStale bool
-	disabled     bool
-	reason       string
-	until        time.Time
-	errCount     int
+	creditsStale     bool
+	creditsUpdatedAt time.Time
+	disabled         bool
+	reason           string
+	until            time.Time
+	errCount         int
 	// modelCool 模型级冷却：model → 解冻时刻（429/6004 上游按模型限额，
 	// 只冷却撞墙的模型，账号对其他模型仍可用）。条目过期后延迟清理。
 	modelCool map[string]time.Time
@@ -158,16 +163,17 @@ type stateFile struct {
 const stateVersion = 3
 
 type accountState struct {
-	Credits        int64                `json:"credits"`
-	Expiring       int64                `json:"expiring,omitempty"`
-	Unusable       int64                `json:"unusable,omitempty"`
-	Disabled       bool                 `json:"disabled"`
-	Reason         string               `json:"reason,omitempty"`
-	Until          time.Time            `json:"until,omitempty"`
-	ModelCool      map[string]time.Time `json:"model_cooling,omitempty"`
-	LastCheckinOK  bool                 `json:"last_checkin_ok,omitempty"`
-	LastCheckinAt  time.Time            `json:"last_checkin_at,omitempty"`
-	LastCheckinMsg string               `json:"last_checkin_msg,omitempty"`
+	Credits          int64                `json:"credits"`
+	Expiring         int64                `json:"expiring,omitempty"`
+	Unusable         int64                `json:"unusable,omitempty"`
+	CreditsUpdatedAt time.Time            `json:"credits_updated_at,omitempty"`
+	Disabled         bool                 `json:"disabled"`
+	Reason           string               `json:"reason,omitempty"`
+	Until            time.Time            `json:"until,omitempty"`
+	ModelCool        map[string]time.Time `json:"model_cooling,omitempty"`
+	LastCheckinOK    bool                 `json:"last_checkin_ok,omitempty"`
+	LastCheckinAt    time.Time            `json:"last_checkin_at,omitempty"`
+	LastCheckinMsg   string               `json:"last_checkin_msg,omitempty"`
 }
 
 // Pool 账号池。
@@ -382,10 +388,15 @@ func (p *Pool) SetCreditDetail(uid string, usable, expiring, unusable int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		now := time.Now()
+		if !now.After(e.creditsUpdatedAt) {
+			now = e.creditsUpdatedAt.Add(time.Nanosecond)
+		}
 		e.credits = usable
 		e.expiring = expiring
 		e.unusable = unusable
 		e.creditsStale = false
+		e.creditsUpdatedAt = now
 	}
 	p.saveLocked()
 }
@@ -495,10 +506,15 @@ func (p *Pool) ReenableIfCredits(uid string, remain, expiring, unusable int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		now := time.Now()
+		if !now.After(e.creditsUpdatedAt) {
+			now = e.creditsUpdatedAt.Add(time.Nanosecond)
+		}
 		e.credits = remain
 		e.expiring = expiring
 		e.unusable = unusable
 		e.creditsStale = false
+		e.creditsUpdatedAt = now
 		if remain > 0 && !e.disabled {
 			e.until = time.Time{}
 			e.reason = ""
@@ -615,22 +631,23 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		}
 	}
 	return Status{
-		UID:             uid,
-		Nickname:        e.a.Nickname,
-		Credits:         e.credits,
-		ExpiringCredits: e.expiring,
-		UnusableCredits: e.unusable,
-		CreditsStale:    e.creditsStale,
-		Cooling:         !e.until.IsZero() && now.Before(e.until),
-		Until:           e.until,
-		Reason:          e.reason,
-		Disabled:        e.disabled,
-		ErrCount:        e.errCount,
-		LastCheckinOK:   e.lastCheckinOK,
-		LastCheckinAt:   e.lastCheckinAt,
-		LastCheckinMsg:  e.lastCheckinMsg,
-		ModelCooling:    mc,
-		LastUsedAt:      e.lastUsedAt,
+		UID:              uid,
+		Nickname:         e.a.Nickname,
+		Credits:          e.credits,
+		ExpiringCredits:  e.expiring,
+		UnusableCredits:  e.unusable,
+		CreditsStale:     e.creditsStale,
+		CreditsUpdatedAt: e.creditsUpdatedAt,
+		Cooling:          !e.until.IsZero() && now.Before(e.until),
+		Until:            e.until,
+		Reason:           e.reason,
+		Disabled:         e.disabled,
+		ErrCount:         e.errCount,
+		LastCheckinOK:    e.lastCheckinOK,
+		LastCheckinAt:    e.lastCheckinAt,
+		LastCheckinMsg:   e.lastCheckinMsg,
+		ModelCooling:     mc,
+		LastUsedAt:       e.lastUsedAt,
 	}
 }
 
@@ -654,18 +671,19 @@ func (p *Pool) load() {
 	stale := sf.Version < stateVersion
 	for uid, s := range sf.Accounts {
 		p.byUID[uid] = &entry{
-			a:              &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
-			credits:        s.Credits,
-			expiring:       s.Expiring,
-			unusable:       s.Unusable,
-			creditsStale:   stale,
-			disabled:       s.Disabled,
-			reason:         s.Reason,
-			until:          s.Until,
-			modelCool:      s.ModelCool,
-			lastCheckinOK:  s.LastCheckinOK,
-			lastCheckinAt:  s.LastCheckinAt,
-			lastCheckinMsg: s.LastCheckinMsg,
+			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+			credits:          s.Credits,
+			expiring:         s.Expiring,
+			unusable:         s.Unusable,
+			creditsStale:     stale,
+			creditsUpdatedAt: s.CreditsUpdatedAt,
+			disabled:         s.Disabled,
+			reason:           s.Reason,
+			until:            s.Until,
+			modelCool:        s.ModelCool,
+			lastCheckinOK:    s.LastCheckinOK,
+			lastCheckinAt:    s.LastCheckinAt,
+			lastCheckinMsg:   s.LastCheckinMsg,
 		}
 	}
 }
@@ -687,16 +705,17 @@ func (p *Pool) saveLocked() {
 			}
 		}
 		sf.Accounts[uid] = accountState{
-			Credits:        e.credits,
-			Expiring:       e.expiring,
-			Unusable:       e.unusable,
-			Disabled:       e.disabled,
-			Reason:         e.reason,
-			Until:          e.until,
-			ModelCool:      mc,
-			LastCheckinOK:  e.lastCheckinOK,
-			LastCheckinAt:  e.lastCheckinAt,
-			LastCheckinMsg: e.lastCheckinMsg,
+			Credits:          e.credits,
+			Expiring:         e.expiring,
+			Unusable:         e.unusable,
+			CreditsUpdatedAt: e.creditsUpdatedAt,
+			Disabled:         e.disabled,
+			Reason:           e.reason,
+			Until:            e.until,
+			ModelCool:        mc,
+			LastCheckinOK:    e.lastCheckinOK,
+			LastCheckinAt:    e.lastCheckinAt,
+			LastCheckinMsg:   e.lastCheckinMsg,
 		}
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")

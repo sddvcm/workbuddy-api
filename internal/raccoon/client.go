@@ -2,6 +2,7 @@ package raccoon
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -234,6 +235,11 @@ func jwtExp(tok string) int64 {
 // ChatStream 发流式（或非流式）对话请求。
 // 返回 (resp.Body, status, nil, nil) 表示成功；上游 4xx/5xx 时返回 (nil, status, body, nil)。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// 模型名本地校验：阶段 C 实测确认上游对未知模型**静默回落到默认模型**并返回 200，
 	// 不校验会让用户以为在用 A 模型、实际消耗 B 模型的额度。
 	// 校验集合 = 静态表 ∪ 已拉取到的动态目录（后者由 FetchModels/FetchModelPricing 填充）。
@@ -244,7 +250,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 	body = forceUpstreamDeepThinking(body)
 	logReasoningStrip(orig, body)
 
-	req, err := http.NewRequest(http.MethodPost, c.baseURL()+EpChat, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+EpChat, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, nil, err
 	}

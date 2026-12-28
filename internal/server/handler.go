@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"workbuddy-api/internal/auth"
@@ -113,6 +115,28 @@ type Config struct {
 	SessionTTL time.Duration
 	// SessionGCInterval 后台清理间隔（非正取默认 5m）。
 	SessionGCInterval time.Duration
+
+	// UnifiedModels 初始统一模型目录开关（默认 false 保持旧行为，热更新用 SetUnifiedModels）。
+	UnifiedModels bool
+	// UpstreamTimeout 统一模式整请求共用上游超时（含所有重试与流式读取）；<=0 默认 120s。
+	UpstreamTimeout time.Duration
+}
+
+type unifiedSnapshotCtxKey struct{}
+
+// WithUnifiedSnapshot 把外层协议入口读取的统一模式开关快照写入 context，
+// 供外层协议转换与内层 Chat handler 在同一请求内使用同一快照。
+func WithUnifiedSnapshot(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, unifiedSnapshotCtxKey{}, enabled)
+}
+
+// UnifiedSnapshotFromContext 读取 context 携带的统一模式开关快照。
+func UnifiedSnapshotFromContext(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	v, ok := ctx.Value(unifiedSnapshotCtxKey{}).(bool)
+	return v, ok
 }
 
 // stickyEntry 粘性路由记录：记录上次路由账号及连续使用次数。
@@ -143,6 +167,10 @@ type Handler struct {
 	// 进程内状态、重启清零（窗口 60s，重建成本极低）。
 	wafIP  wafIPGate
 	sticky map[string]*stickyEntry // runtimeKind → stickyEntry
+
+	// unifiedModels 统一模型目录开关：每个请求开始时读快照，热更新不影响在途请求。
+	unifiedModels atomic.Bool
+	unifiedDeps   unifiedDeps
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -173,6 +201,7 @@ func NewHandler(cfg Config) *Handler {
 		cfg.RefreshSkew = 10 * time.Minute
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), sticky: make(map[string]*stickyEntry), ledger: cfg.Ledger, stats: cfg.Stats}
+	h.unifiedModels.Store(cfg.UnifiedModels)
 	if cfg.SessionEnabled {
 		h.sessions = session.New(session.Config{
 			TTL:        cfg.SessionTTL,
@@ -235,9 +264,8 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 		return rt.Pool.PickForModel(model)
 	}
 
-	h.stickyMu.RLock()
+	h.stickyMu.Lock()
 	sticky := h.sticky[h.stickyKey(rt.Kind)]
-	h.stickyMu.RUnlock()
 
 	// 尝试粘性路由
 	if sticky != nil && sticky.uid != "" && sticky.reqCount < sticky.maxReqs {
@@ -248,10 +276,12 @@ func (h *Handler) pickWithSticky(rt *Runtime, model string) *auth.Auth {
 			if ok && !status.Cooling && !status.Disabled && !modelCooled {
 				log.Printf("sticky route platform=%s uid=%s count=%d/%d",
 					rt.Kind, sticky.uid, sticky.reqCount, sticky.maxReqs)
+				h.stickyMu.Unlock()
 				return acct
 			}
 		}
 	}
+	h.stickyMu.Unlock()
 
 	// 降级：选择对当前模型可用的、余额最高的 healthy 账号
 	acct := rt.Pool.PickForModel(model)
@@ -489,6 +519,9 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) modelList() []map[string]any {
+	if h.UnifiedModels() {
+		return h.unifiedModelList()
+	}
 	out := []map[string]any{}
 	for _, k := range h.runtimeKinds() {
 		rt := h.cfg.Runtimes[k]
@@ -608,7 +641,14 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 			dynamicModelsCache.lastFail = now
 			dynamicModelsCache.Unlock()
 		}
+		// 刷新失败保留上次成功缓存（若存在），避免已有模型目录因瞬时抖动消失。
+		rt.mu.RLock()
+		cached := append([]provider.ModelInfo(nil), rt.models...)
+		rt.mu.RUnlock()
 		log.Printf("models fetch failed platform=%s uid=%s err=%v n=%d", rt.Kind, acct.UID, err, len(infos))
+		if len(cached) > 0 {
+			return cached
+		}
 		return nil
 	}
 	now := time.Now()
@@ -628,6 +668,10 @@ func (h *Handler) fetchRuntimeModels(rt *Runtime) []provider.ModelInfo {
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	unifiedSnapshot, hasSnapshot := UnifiedSnapshotFromContext(r.Context())
+	if !hasSnapshot {
+		unifiedSnapshot = h.UnifiedModels()
+	}
 	body, err := ReadBodyLimited(r)
 	if err != nil {
 		if errors.Is(err, errTooLarge) {
@@ -644,6 +688,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 解析错误不再静默（issue #30）：截断/损坏的 body 若吞掉错误会误报 invalid_model
 	if err := json.Unmarshal(body, &peek); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body: "+err.Error())
+		return
+	}
+	if unifiedSnapshot {
+		// 每次请求开始只拍一次开关快照：请求中途切换开关不影响本次路由与响应口径。
+		h.chatCompletionsUnified(w, r, body, peek.Model, peek.Stream)
 		return
 	}
 	rt, model, err := h.runtimeForModel(peek.Model)
@@ -1145,12 +1194,21 @@ func (sw *statWriter) Flush() {
 // rewriteModel 改写发往上游的请求体：修补工具轮的空 content（见
 // normalizeToolTurnContent），并把 model 覆盖为路由后的真实模型名。
 func rewriteModel(body []byte, model string) ([]byte, error) {
+	return rewriteModelWithEffort(body, model, "")
+}
+
+// rewriteModelWithEffort 在一次 JSON 解析/序列化中同时完成 model 改写、工具轮 content 修补
+// 与命中档位的 reasoning_effort 写入；effort 为空时保持原 reasoning_effort 不变。
+func rewriteModelWithEffort(body []byte, model, effort string) ([]byte, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
 	}
 	normalizeToolTurnContent(obj)
 	obj["model"] = model
+	if effort != "" {
+		obj["reasoning_effort"] = effort
+	}
 	return json.Marshal(obj)
 }
 

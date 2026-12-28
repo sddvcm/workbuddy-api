@@ -42,6 +42,7 @@ type SystemOneHandler func(w http.ResponseWriter, r *http.Request, state string,
 // Gateway 三接口兼容层。零值不可用，须经 New 构造。
 type Gateway struct {
 	inner        http.Handler
+	unifiedSrc   interface{ IsUnifiedModel(string) bool }
 	apiKey       string
 	apiKeySource func() string // 非 nil 时优先于 apiKey（面板热改 Key 后立即跟随）
 	router       Router
@@ -55,11 +56,22 @@ func New(cfg Config) *Gateway {
 	if cfg.Inner == nil {
 		return nil
 	}
-	return &Gateway{
+	g := &Gateway{
 		inner:        cfg.Inner,
 		apiKey:       cfg.APIKey,
 		router:       cfg.Router,
 		maxTokensCap: cfg.MaxTokensCap,
+	}
+	if us, ok := cfg.Inner.(interface{ IsUnifiedModel(string) bool }); ok {
+		g.unifiedSrc = us
+	}
+	return g
+}
+
+// SetUnifiedSource 注入统一模型判断源（便于外层在构造后显式绑定内层 Handler）。
+func (g *Gateway) SetUnifiedSource(src interface{ IsUnifiedModel(string) bool }) {
+	if g != nil {
+		g.unifiedSrc = src
 	}
 }
 
@@ -165,11 +177,16 @@ type chatRequest = map[string]any
 
 // callChat 把 Chat 请求投递给内层，返回其响应（流式 raw body / 非流式已解析）。
 func (g *Gateway) callChat(w http.ResponseWriter, r *http.Request, req chatRequest, stream bool) (*innerResult, error) {
+	return g.callChatWithSnapshot(w, r, req, stream, g.snapshotUnifiedMode())
+}
+
+func (g *Gateway) callChatWithSnapshot(w http.ResponseWriter, r *http.Request, req chatRequest, stream bool, unifiedSnapshot bool) (*innerResult, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
-	return g.call(r.Context(), "/v1/chat/completions", body, g.key())
+	ctx := server.WithUnifiedSnapshot(r.Context(), unifiedSnapshot)
+	return g.call(ctx, "/v1/chat/completions", body, g.key())
 }
 
 // readChatResponse 读取内层非流式响应，返回 (状态码, 原始 body)。
@@ -216,6 +233,10 @@ func parseJSONBody(w http.ResponseWriter, r *http.Request, anthropicShape bool) 
 
 // resolveModel 解析模型名，失败时按协议形状回错误。
 func (g *Gateway) resolveModel(w http.ResponseWriter, model string, anthropicShape bool) (string, bool) {
+	return g.resolveUnifiedModelForSnapshot(w, model, anthropicShape, g.snapshotUnifiedMode())
+}
+
+func (g *Gateway) resolveModelLegacy(w http.ResponseWriter, model string, anthropicShape bool) (string, bool) {
 	var resolved string
 	var rerr error
 	g.withRouter(func(rt *Router) {

@@ -201,7 +201,8 @@ function modelsJsonConfirmHTML(pv) {
   rows.push(`<div class="hint" style="margin-top:0">
     将写入 <b>${pv.will_write}</b> 个模型${pv.skipped ? `（另有 ${pv.skipped} 个无倍率模型不写入）` : ""}<br>
     文件：<code>${esc(pv.path)}</code><br>
-    端点：<code>${esc(pv.endpoint)}</code>
+    端点：<code>${esc(pv.endpoint)}</code><br>
+    ${pv.unified_models ? "模式：<b>统一模型目录</b>（按版本去重，包含未定价模型，不含渠道前缀与倍率后缀）" : "模式：原有模式（含渠道前缀与倍率后缀）"}
   </div>`);
   return rows.join("");
 }
@@ -700,6 +701,9 @@ function renderFees(fees) {
     return;
   }
   let html = `<div class="note">${esc(fees.note || "")}</div>`;
+  if (fees.unified_models) {
+    html += `<div class="note">统一模型目录已开启：点击模型名复制统一版本名（如 <code>deepseek-v4.1-flash</code>），服务端自动选择可用渠道；表内倍率供比价参考。</div>`;
+  }
   if (fees.cached_at) html += `<div class="note">费率上次更新：${esc(fees.cached_at)}</div>`;
   if (fees.error) html += `<div class="note" style="color:var(--danger)">${esc(fees.error)}</div>`;
 
@@ -742,8 +746,8 @@ function renderFees(fees) {
   };
 
   // 模型 id 的 tooltip：能拿到上下文则展示，否则明确说未知
-  const modelTip = (m) => {
-    const parts = [`模型：${m.model}`];
+  const modelTip = (m, displayID) => {
+    const parts = [`模型：${displayID || m.model}`];
     if (m.has_context && m.context_window) {
       parts.push(`上下文窗口：${fmtTokens(m.context_window)}`);
       if (m.max_tokens) parts.push(`最大输出：${fmtTokens(m.max_tokens)}`);
@@ -777,18 +781,21 @@ function renderFees(fees) {
   };
 
   // 模型标识单元格：模型名 + 上下文/能力/促销标记。
-  // 模型名可点击复制。复制内容 = **带倍率后缀**的完整标识（如
+  // 模型名可点击复制。旧模式复制内容 = **带倍率后缀**的完整标识（如
   // `workbuddy/glm-5.3-flash (0.06x)`）—— 后端路由会剥掉后缀，所以粘到客户端
   // 仍能正常请求，而用户在客户端里能看到「这个烧多少积分」。
-  // 无倍率（上游未返回定价）的模型复制裸名，不用 0 冒充。
-  // data-mid 存复制内容供事件委托读取；data-plain 存裸名（显示/tooltip 用）。
+  // 旧模式无倍率（上游未返回定价）的模型复制裸名，不用 0 冒充。
+  // 统一模式复制公开版本名（public_id，缺失时兜底 m.model），不带渠道前缀与倍率。
+  // data-mid 存复制内容供事件委托读取；data-plain 存裸名（tooltip 用）。
   const modelIdCell = (m, kind) => {
     if (!m) return "";
-    const plain = `${kind}/${m.model}`;
+    const unified = !!fees.unified_models;
+    const pub = (m.public_id || m.model || "");
+    const plain = unified ? pub : `${kind}/${m.model}`;
     // 有明确倍率才加后缀；free(0.00) 也要显示 —— 用户需要知道「这个免费」。
-    const copy = m.priced ? plain + ` (${m.rate.toFixed(2)}x)` : plain;
+    const copy = (!unified && m.priced) ? plain + ` (${m.rate.toFixed(2)}x)` : plain;
     const copyTip = `点击复制：${copy}`;
-    const title = `${modelTip(m)}\n${copyTip}`;
+    const title = `${modelTip(m, unified ? pub : "")}\n${copyTip}`;
     return `<code class="fee-model-copy" data-mid="${esc(copy)}" data-plain="${esc(plain)}" role="button" tabindex="0" title="${esc(title)}">${esc(m.model)}</code>`
       + `${ctxTag(m)}${capIcons(m)}${noteCell(m)}`;
   };
@@ -1579,6 +1586,9 @@ function openSettings() {
   $("selCh").innerHTML = channels.map(c => `<option value="${c}">${c}</option>`).join("");
   $("selCh").value = cc.default_channel || (channels[0] || "");
   $("inMaxTok").value = cc.max_tokens_cap || 0;
+  $("chkUnifiedModels").checked = !!cc.unified_models;
+  syncUnifiedConflictBox();
+  $("chkUnifiedModels").onchange = syncUnifiedConflictBox;
   const map = cc.model_map || {};
   const entries = Object.entries(map);
   $("mapSummary").textContent = entries.length === 0 ? "（空）" : entries.map(([k,v]) => `${k} → ${v}`).join("\u00A0 \u00A0");
@@ -1611,6 +1621,39 @@ function openSettings() {
 
 function closeSettings() {
   $("settingsOverlay").classList.add("hidden");
+}
+
+// syncUnifiedConflictBox 在设置弹层里提示统一版本名与旧 model_map / 默认渠道的潜在同名冲突。
+function syncUnifiedConflictBox() {
+  const box = $("unifiedConflictBox");
+  if (!box) return;
+  if (!$("chkUnifiedModels")?.checked) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const warns = (state?.compat?.conflicts) || [];
+  // 如果用户改了映射表但还没保存，也用当前编辑器内容即时算一遍同名冲突。
+  const live = [];
+  const mapText = $("mapText")?.value || "";
+  if (mapText) {
+    for (const line of mapText.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith("#") || !s.includes("=")) continue;
+      const k = s.split("=")[0].trim();
+      if (/^[a-z0-9._-]+$/i.test(k) && /^[a-z]+-\d/.test(k)) {
+        live.push(`映射键「${k}」看起来像模型版本名：开启统一目录后该键若属于已聚合版本，将优先走统一路由`);
+      }
+    }
+  }
+  const all = [...new Set([...warns, ...live])];
+  if (!all.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = "<b>路由冲突提示：</b><br>" + all.map((w) => esc(w)).join("<br>");
+  box.classList.remove("hidden");
 }
 
 // syncStrategyDesc 按当前选中的策略刷新说明文案。
@@ -1675,8 +1718,12 @@ async function saveSettings() {
   }
   const defaultChannel = $("selCh").value;
   const maxTokensCap = parseInt($("inMaxTok").value, 10) || 0;
+  const unifiedModels = $("chkUnifiedModels").checked;
   try {
-    await api("/api/config/compat", { default_channel: defaultChannel, max_tokens_cap: maxTokensCap, model_map: modelMap });
+    const r = await api("/api/config/compat", { default_channel: defaultChannel, max_tokens_cap: maxTokensCap, unified_models: unifiedModels, model_map: modelMap });
+    if (r.warnings && r.warnings.length) {
+      toast("已保存统一路由（含冲突提示）：" + r.warnings[0]);
+    }
   } catch (e) { toast(e.message); return; }
 
   // 4) 临期阈值（1/2/3 天，独立端点即时生效）
@@ -1716,6 +1763,7 @@ async function saveSettings() {
   toast(adminPass ? "设置已保存，管理密码已生效" : "设置已保存");
   closeSettings();
   loadState();
+  loadFees(); // 统一模型开关影响费率表的模型复制格式，保存后立即刷新
 }
 
 // clearAdminPassword 「清除」按钮：关闭面板鉴权（仅环回监听允许，后端会校验）。
@@ -1907,6 +1955,15 @@ function bind() {
   $("modelsJsonOverlay").onclick = (e) => { if (e.target === $("modelsJsonOverlay")) closeModelsJson(); };
   $("chkAutostart").onchange = toggleAutostart;
   $("selStrategy").onchange = syncStrategyDesc;
+  $("btnRouteQuery").onclick = () => { routeExpanded = new Set(); loadRouteLogs(true); };
+  $("routeLogsTable").onclick = (e) => {
+    const tr = e.target.closest("tr[data-rid]");
+    if (!tr || !$("routeLogsTable").contains(tr)) return;
+    const id = tr.dataset.rid;
+    if (routeExpanded.has(id)) routeExpanded.delete(id);
+    else routeExpanded.add(id);
+    if (routeLastData) renderRouteLogs(routeLastData);
+  };
   $("btnAdminLogout").onclick = () => logout();
   $("btnClearAdminPass").onclick = clearAdminPassword;
   $("btnAdminLogin").onclick = submitLogin;
@@ -2283,6 +2340,7 @@ async function loadStats() {
     renderStats(s);
     renderAbnormal(s.abnormal || []);
     if (lg) renderLogs(lg.rows || []);
+    loadRouteLogs(false).catch(() => {}); // 路由尝试日志独立拉取，失败不影响基础统计
     stMarkUpdated();
   } catch (e) {
     stMarkStale();
@@ -2501,6 +2559,141 @@ function renderLogs(rows) {
       `<td>${r.total_sec ? r.total_sec.toFixed(1) + "s" : "—"}</td><td>${r.credit > 0 ? fmtCreditS(r.credit) : "—"}</td></tr>`;
   }
   $("stLogs").innerHTML = rows.length ? h : `<tr><td class="st-empty">暂无请求</td></tr>`;
+}
+
+// ---------- 路由与切换日志（按次展示尝试明细；账号已哈希脱敏） ----------
+const ROUTE_LOG_KIND_LABEL = {
+  ok: "成功", success: "成功", rate_limit: "限流", timeout: "超时",
+  server_error: "服务端错误", stream_error: "流内错误", auth_error: "认证失败",
+  credit_error: "额度不足", content_blocked: "内容拦截", client_error: "请求错误",
+  model_cooldown: "模型冷却", network_error: "网络错误", unavailable: "不可用",
+};
+let routeExpanded = new Set();
+let routeLastData = null;
+
+function routeKindLabel(k) {
+  return ROUTE_LOG_KIND_LABEL[k] || (k || "—");
+}
+
+function buildRouteLogsUrl() {
+  const p = new URLSearchParams();
+  p.set("limit", "200");
+  const m = ($("routeFilterModel")?.value || "").trim();
+  const ch = $("routeFilterChannel")?.value || "";
+  const fc = $("routeFilterFailChannel")?.value || "";
+  const kind = $("routeFilterKind")?.value || "";
+  const since = $("routeFilterSince")?.value || "";
+  const until = $("routeFilterUntil")?.value || "";
+  if (m) p.set("model", m);
+  if (ch) p.set("channel", ch);
+  if (fc) p.set("fail_channel", fc);
+  if (kind) p.set("kind", kind);
+  if (since) p.set("since", since);
+  if (until) p.set("until", until);
+  if ($("routeFilterFailedOnly")?.checked) p.set("only_failed", "1");
+  return "/api/stats/routes?" + p.toString();
+}
+
+async function loadRouteLogs(forceReload) {
+  const tbl = $("routeLogsTable");
+  if (!tbl) return;
+  try {
+    const data = await api(buildRouteLogsUrl());
+    if (!data || data.disabled) {
+      tbl.innerHTML = `<tr><td class="st-empty">运行统计未启用</td></tr>`;
+      return;
+    }
+    // 首次填充渠道下拉选项，保留已选值。
+    const chs = data.channels || [];
+    for (const id of ["routeFilterChannel", "routeFilterFailChannel"]) {
+      const sel = $(id);
+      if (!sel) continue;
+      // 渠道列表有变化就更新下拉选项（首轮空数据不能把选项锁死在“全部”）。
+      const sig = chs.join("|");
+      if (sel.dataset.sig === sig) continue;
+      sel.dataset.sig = sig;
+      const cur = sel.value;
+      const first = id === "routeFilterChannel" ? "全部渠道" : "失败渠道：全部";
+      sel.innerHTML = `<option value="">${first}</option>` + chs.map((c) => `<option value="${esc(c)}">${esc(chLabel(c))}</option>`).join("");
+      sel.value = cur;
+      sel.dataset.inited = "1";
+    }
+    renderRouteLogs(data.rows || []);
+  } catch (e) {
+    // 静默保留旧内容，避免轮询刷屏
+  }
+}
+
+function renderRouteLogs(rows) {
+  const tbl = $("routeLogsTable");
+  if (!tbl) return;
+  routeLastData = rows;
+  let h = `<tr><th>时间</th><th>模型</th><th>结果</th><th>尝试数</th><th>最终渠道</th><th>状态</th><th>请求编号</th></tr>`;
+  if (!rows.length) {
+    tbl.innerHTML = h + `<tr><td colspan="7" class="st-empty">暂无路由记录（发起请求后在此查看每次尝试与切换原因）</td></tr>`;
+    return;
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const id = r.request_id || ("row-" + i);
+    const nAtt = (r.attempts || []).length;
+    const switched = nAtt > 1 && r.success;
+    const pill = r.success
+      ? (switched ? `<span class="route-pill warn">切换后成功</span>` : `<span class="route-pill">成功</span>`)
+      : `<span class="route-pill bad">失败</span>`;
+    const status = ((r.status || 0) >= 400 || !r.success) ? `<span class="st-bad">${r.status || "错误"}</span>` : String(r.status || "—");
+    const sumMs = (r.attempts || []).reduce((acc, a) => acc + (Number(a.duration_ms) || 0), 0);
+    const open = routeExpanded.has(id);
+    const arrow = open ? "▾" : "▸";
+    h += `<tr class="route-row-summary" data-rid="${esc(id)}" title="点击展开/收起每次渠道尝试">` +
+      `<td class="st-mono">${esc(String(r.time || "").replace("T", " ").slice(5, 19))}</td>` +
+      `<td class="st-mono">${esc(r.model)}</td>` +
+      `<td>${pill}</td>` +
+      `<td title="各次尝试耗时合计 ${sumMs}ms">${arrow} ${nAtt} 次${sumMs ? ` · ${sumMs}ms` : ""}</td>` +
+      `<td>${esc(r.channel || "—")}</td>` +
+      `<td>${status}</td>` +
+      `<td class="st-mono" style="font-size:11px">${esc(id)}</td></tr>`;
+    if (open) {
+      h += `<tr class="route-row-detail"><td colspan="7">${routeAttemptDetailHTML(r.attempts || [])}</td></tr>`;
+    }
+  }
+  tbl.innerHTML = h;
+}
+
+function routeAttemptDetailHTML(attempts) {
+  const efforts = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "none", "off", "auto"]);
+  const cleanEffort = (v) => efforts.has(v) ? v : "";
+  const effortLabel = (a) => {
+    const req = cleanEffort(a.requested_effort);
+    const eff = cleanEffort(a.effective_effort);
+    if (!req && !eff) return "—";
+    if (!req) return esc(eff);
+    if (!eff) return `${esc(req)} <span class="route-effort-unconfirmed" title="请求指定了档位，但未收到实际上游档位确认">未确认</span>`;
+    if (req === eff) return esc(req);
+    return `${esc(req)} → ${esc(eff)}`;
+  };
+  const effortTitle = (a) => {
+    const reqRaw = cleanEffort(a.requested_effort);
+    const effRaw = cleanEffort(a.effective_effort);
+    if (!reqRaw && !effRaw) return "未指定思考档位";
+    const req = reqRaw || "—";
+    const eff = effRaw || (reqRaw ? "未确认" : "—");
+    return `请求档位：${req} / 实际档位：${eff}`;
+  };
+  let h = `<table class="route-attempt-table"><colgroup>` +
+    `<col style="width:5%"><col style="width:12%"><col style="width:18%"><col style="width:20%"><col style="width:14%"><col style="width:13%"><col style="width:8%"><col style="width:10%">` +
+    `</colgroup><thead><tr>` +
+    `<th>次序</th><th>渠道</th><th>脱敏账号</th><th>请求模型</th><th>思考强度</th><th>结果分类</th><th>状态码</th><th>耗时</th></tr></thead><tbody>`;
+  attempts.forEach((a, idx) => {
+    const failed = (a.status >= 400) || (a.kind && a.kind !== "ok" && a.kind !== "success");
+    const kindHtml = failed ? `<span class="st-bad">${esc(routeKindLabel(a.kind))}</span>` : `<span class="route-pill">${esc(routeKindLabel(a.kind))}</span>`;
+    h += `<tr><td>${idx + 1}</td><td>${esc(a.channel || "—")}</td>` +
+      `<td class="st-mono" title="${esc(a.account || "")}">${esc(a.account || "—")}</td>` +
+      `<td class="st-mono" title="${esc(a.model || "")}">${esc(a.model || "—")}</td>` +
+      `<td class="route-effort-cell" title="${esc(effortTitle(a))}">${effortLabel(a)}</td>` +
+      `<td title="${esc(routeKindLabel(a.kind))}">${kindHtml}</td><td>${a.status || "—"}</td><td>${Number(a.duration_ms) || 0}ms</td></tr>`;
+  });
+  return h + `</tbody></table>`;
 }
 
 // 异常账号（三级：disabled 已停用 / cool 整号冷却 / err 错误累计；无异常整块隐藏）

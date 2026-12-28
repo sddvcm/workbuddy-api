@@ -355,3 +355,49 @@ func TestLoadExplicitEmptyAPIKeyDisablesAuth(t *testing.T) {
 		t.Fatalf("显式空字符串应关闭鉴权，实际=%q", c.APIKey)
 	}
 }
+
+// TestCompatUnifiedModelsDefaultAndPersistence 锁定统一模型开关：
+// 旧配置缺字段时默认 false；开启后落盘、重载保留；config.example.json 与默认值一致。
+func TestCompatUnifiedModelsDefaultAndPersistence(t *testing.T) {
+	if Default().Compat.UnifiedModels {
+		t.Fatal("unified_models 默认必须为 false（旧模式）")
+	}
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(fp, []byte(`{"compat":{"default_channel":"workbuddy","model_map":{"claude-*":"workbuddy/glm-5.2"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Compat.UnifiedModels {
+		t.Fatal("旧配置未写 unified_models 时必须保持关闭")
+	}
+	if c.Compat.ModelMap["claude-*"] != "workbuddy/glm-5.2" {
+		t.Fatal("旧 model_map 不应丢失")
+	}
+
+	c.Compat.UnifiedModels = true
+	if err := Save(c, fp); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.Compat.UnifiedModels || c2.Compat.ModelMap["claude-*"] != "workbuddy/glm-5.2" {
+		t.Fatalf("unified_models 重启持久化失败或覆盖了旧映射: %+v", c2.Compat)
+	}
+}
+
+func TestConfigExampleMatchesDefaultUnifiedModels(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.json")
+	c, err := Load(examplePath)
+	if err != nil {
+		t.Fatalf("config.example.json 解析失败: %v", err)
+	}
+	if c.Compat.UnifiedModels != Default().Compat.UnifiedModels {
+		t.Fatalf("config.example.json unified_models=%v 与 Default()=%v 不一致", c.Compat.UnifiedModels, Default().Compat.UnifiedModels)
+	}
+}

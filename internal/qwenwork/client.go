@@ -8,6 +8,7 @@ package qwenwork
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -223,6 +224,11 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 // body 是 server 侧改写后的 OpenAI 请求；本渠道透传（补 request_id/session_id + model key 映射）。
 // 非 2xx 时 rc=nil、respBody=上游响应体、err=nil；仅传输层失败才返回 err。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	prepared, err := c.prepareChatBody(body)
 	if err != nil {
 		return nil, 0, nil, err
@@ -236,7 +242,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status
 		return nil, 0, nil, fmt.Errorf("cosy session: %w", err)
 	}
 	rawURL := c.gateway() + EpChat
-	req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(prepared))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(prepared))
 	if err != nil {
 		return nil, 0, nil, err
 	}

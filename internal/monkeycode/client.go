@@ -12,6 +12,7 @@ package monkeycode
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -195,6 +196,11 @@ func unknownModelBody(m string) []byte {
 //
 // 两处的签名对象都是同一个固定常量 signatureSystemPrompt，故签名值相同、共用缓存。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
+	return c.ChatStreamContext(context.Background(), a, body)
+}
+
+// ChatStreamContext 同 ChatStream，但把 ctx 传给底层 HTTP 请求（含响应体读取）。
+func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
 	model := modelOf(body)
 	if !modelAllowed(model) {
 		return nil, http.StatusBadRequest, unknownModelBody(model), nil
@@ -221,7 +227,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []by
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, c.base(a)+path, bytes.NewReader(out))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base(a)+path, bytes.NewReader(out))
 	if err != nil {
 		return nil, 0, nil, err
 	}

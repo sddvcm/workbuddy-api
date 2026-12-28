@@ -19,6 +19,7 @@ const ringCap = 128
 // ReqRow 请求级日志行（内存环形，不持久化）。
 type ReqRow struct {
 	Seq       int64   `json:"seq"`
+	RequestID string  `json:"request_id,omitempty"`
 	Time      string  `json:"time"`
 	Model     string  `json:"model"`
 	Mode      string  `json:"mode"` // "流" / "非流"

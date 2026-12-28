@@ -22,6 +22,7 @@ import (
 
 // handleResponses 处理 POST /v1/responses。
 func (g *Gateway) handleResponses(w http.ResponseWriter, r *http.Request) {
+	unifiedSnapshot := g.snapshotUnifiedMode()
 	body, ok := parseJSONBody(w, r, false)
 	if !ok {
 		return
@@ -40,41 +41,50 @@ func (g *Gateway) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	model := asString(body["model"])
-	resolved, ok := g.resolveModel(w, model, false)
+	resolved, ok := g.resolveUnifiedModelForSnapshot(w, model, false, unifiedSnapshot)
 	if !ok {
 		return
 	}
 	stream := asBool(body["stream"])
 
-	req, err := responsesToChat(body, resolved, g.maxTokensCap)
+	g.mu.RLock()
+	maxTokensCap := g.maxTokensCap
+	g.mu.RUnlock()
+	req, err := responsesToChat(body, resolved, maxTokensCap)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	preserveSessionKeys(body, req)
 
-	res, err := g.callChat(w, r, req, stream)
+	res, err := g.callChatWithSnapshot(w, r, req, stream, unifiedSnapshot)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", err.Error())
+		if unifiedSnapshot {
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", "upstream request could not be completed")
+		} else {
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", err.Error())
+		}
 		return
 	}
 
 	if stream {
-		g.streamResponses(w, r, res, model, req)
+		g.streamResponsesWithMode(w, r, res, model, req, unifiedSnapshot)
 		return
 	}
 
+	copyRequestIDHeader(w, res)
 	status, raw, err := readChatResponse(res)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_read", err.Error())
+		writeOpenAIErrorWithRequestID(w, http.StatusBadGateway, "upstream_read", "upstream response could not be read", requestIDFromHeader(res.Header))
 		return
 	}
 	if status >= 400 {
-		writeUpstreamError(w, status, raw, false)
+		g.writeUpstreamErrorMode(w, status, raw, false, unifiedSnapshot)
 		return
 	}
 	chatResp, err := decodeChatResponse(raw)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
+		writeOpenAIErrorWithRequestID(w, http.StatusBadGateway, "upstream_parse", "upstream response could not be parsed", requestIDFromHeader(w.Header()))
 		return
 	}
 	writeJSON(w, http.StatusOK, buildResponsesResponse(chatResp, model))
@@ -187,6 +197,7 @@ func responsesToChat(in map[string]any, resolvedModel string, maxTokensCap int) 
 			out[k] = n
 		}
 	}
+	preserveSessionKeys(in, out)
 	return out, nil
 }
 

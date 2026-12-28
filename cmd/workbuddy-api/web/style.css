@@ -442,6 +442,22 @@ code.about-repo:active { transform: translateY(1px); }
 .cfg-section { padding: 12px 0 4px; border-top: 1px solid var(--border); }
 .cfg-section:first-child { border-top: none; padding-top: 2px; }
 .cfg-heading { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 10px; }
+.unified-conflict { margin: 6px 0; padding: 8px 10px; border-radius: 4px; background: #fff7ed; color: #9a3412; font-size: 12px; line-height: 1.5; }
+.route-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.route-filter-bar .input, .route-filter-bar .select { font-size: 12px; padding: 4px 6px; min-height: 28px; }
+.route-filter-bar #routeFilterModel { width: 150px; }
+.route-filter-bar .select { max-width: 155px; }
+.route-filter-bar input[type="date"] { width: 132px; }
+.route-filter-check { font-size: 12px; color: var(--muted, #666); display: inline-flex; align-items: center; gap: 4px; }
+.route-row-summary { cursor: pointer; }
+.route-row-detail > td { background: #fafbfc; padding: 8px 12px !important; white-space: normal; }
+.route-attempt-table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+.route-attempt-table th, .route-attempt-table td { padding: 4px 8px; border-bottom: 1px solid rgba(23,23,23,0.08); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.route-attempt-table th { color: #71717a; font-weight: 500; }
+.route-effort-unconfirmed { color: #b45309; font-size: 11px; }
+.route-pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: #e4f6ec; color: #166534; }
+.route-pill.bad { background: #fde8e8; color: #991b1b; }
+.route-pill.warn { background: #fef3c7; color: #92400e; }
 .lbl.wide { width: 90px; flex-shrink: 0; white-space: nowrap; }
 
 /* 渠道代理行 */

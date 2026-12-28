@@ -14,11 +14,12 @@ import (
 // 保留 token_days/req_days 历史；flush 一次后即转为新格式。
 func TestLoadLegacyStatsJSON(t *testing.T) {
 	dir := t.TempDir()
-	legacy := `{
-  "token_days": {"2026-09-20": 12345},
-  "req_days": {"2026-09-20": 7},
+	day := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
+	legacy := fmt.Sprintf(`{
+  "token_days": {%q: 12345},
+  "req_days": {%q: 7},
   "accts": {"370999939580348": "2026-09-21T22:06:12+08:00"}
-}`
+}`, day, day)
 	if err := os.WriteFile(filepath.Join(dir, "stats.json"), []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func TestLoadLegacyStatsJSON(t *testing.T) {
 	s.flushLocked()
 	s.mu.Unlock()
 	raw, _ := os.ReadFile(filepath.Join(dir, "stats.json"))
-	if bytes.Contains(raw, []byte(`"2026-09-21T22:06:12`)) {
+	if bytes.Contains(raw, []byte(`2026-09-21T22:06:12`)) {
 		t.Fatalf("落盘后不应残留旧字符串格式: %s", raw)
 	}
 }
@@ -49,12 +50,13 @@ func TestLoadLegacyStatsJSON(t *testing.T) {
 func TestLoadBOMTolerance(t *testing.T) {
 	dir := t.TempDir()
 	today := time.Now().Format("2006-01-02")
+	pastDay := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
 	now := time.Now().Format(time.RFC3339)
 	body := fmt.Sprintf(`{
-  "token_days": {"2026-09-20": 100},
+  "token_days": {%q: 100},
   "req_days": {},
   "accts": {"a1": {"day": %q, "burn_since": %q, "credit_out": 42}}
-}`, today, now)
+}`, pastDay, today, now)
 	raw := append([]byte("\xef\xbb\xbf"), []byte(body)...)
 	if err := os.WriteFile(filepath.Join(dir, "stats.json"), raw, 0o644); err != nil {
 		t.Fatal(err)

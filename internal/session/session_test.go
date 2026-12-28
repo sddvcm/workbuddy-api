@@ -183,6 +183,75 @@ func TestGCLifecycle(t *testing.T) {
 	}
 }
 
+// TestGCRapidRestart 快速连续停止并重启 GC：旧 worker 不得残留到下一轮继续清理。
+func TestGCRapidRestart(t *testing.T) {
+	r := New(Config{GCInterval: time.Millisecond, Available: fixedAvailable("a", "b")})
+	for i := 0; i < 50; i++ {
+		r.StartGC()
+		r.StartGC() // 重复启动仍只保留一个 worker
+		r.Resolve("workbuddy", "live")
+		r.StopGC()
+		r.StopGC() // 重复停止幂等
+
+		key := string(rune('a'+i%26)) + "-expired"
+		r.mu.Lock()
+		r.entries[key] = entry{uid: "a", lastActive: time.Now().Add(-time.Hour)}
+		r.mu.Unlock()
+
+		// 给潜在残留的旧 worker 充足调度机会去误清理（远短于生命周期测试的固定等待，
+		// 且每轮都验证上一轮 StopGC 的完成保证）。
+		time.Sleep(2 * time.Millisecond)
+		r.mu.RLock()
+		_, ok := r.entries[key]
+		r.mu.RUnlock()
+		if !ok {
+			t.Fatalf("第 %d 轮 StopGC 返回后过期项仍被清理，存在未退出的旧 worker", i)
+		}
+	}
+}
+
+// TestGCConcurrentStartStop 并发 StartGC/StopGC 不死锁、不泄漏，最终 StopGC 后不再清理。
+func TestGCConcurrentStartStop(t *testing.T) {
+	r := New(Config{GCInterval: time.Millisecond, TTL: 5 * time.Millisecond, Available: fixedAvailable("a", "b")})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					if i%2 == 0 {
+						r.StartGC()
+					} else {
+						r.StopGC()
+					}
+					r.Resolve("workbuddy", "concurrent")
+				}
+			}(i)
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("并发 StartGC/StopGC 发生死锁")
+	}
+
+	r.StopGC()
+	r.mu.Lock()
+	r.entries["after-stop"] = entry{uid: "a", lastActive: time.Now().Add(-time.Hour)}
+	r.mu.Unlock()
+	time.Sleep(10 * time.Millisecond)
+	r.mu.RLock()
+	_, ok := r.entries["after-stop"]
+	r.mu.RUnlock()
+	if !ok {
+		t.Fatal("并发启停结束并 StopGC 后仍发生后台清理")
+	}
+}
+
 // TestConcurrentResolveSameKey 并发同 key 不得重复分配出不同账号
 // （TOCTOU 防护：写锁内必须 re-check）。
 func TestConcurrentResolveSameKey(t *testing.T) {

@@ -85,7 +85,11 @@ func (a *App) WriteWorkBuddyModelsJSON(exclude []provider.Kind) (*ModelsJSONResu
 	if err != nil {
 		return nil, err
 	}
+	return a.writeWorkBuddyModelsJSONTo(path, exclude)
+}
 
+// writeWorkBuddyModelsJSONTo 执行预览后写入（path 可注入临时目录用于测试）。
+func (a *App) writeWorkBuddyModelsJSONTo(path string, exclude []provider.Kind) (*ModelsJSONResult, error) {
 	// 端点与 key 取当前生效配置：写死后端口/密钥变更就同步不了。
 	apiKey := a.adminAPIKey()
 	endpoint := a.modelsJSONEndpoint()
@@ -96,6 +100,43 @@ func (a *App) WriteWorkBuddyModelsJSON(exclude []provider.Kind) (*ModelsJSONResu
 	skipStr := make(map[string]bool, len(exclude))
 	for _, k := range exclude {
 		skipStr[k.String()] = true
+	}
+
+	if a.unifiedEnabledNow() {
+		// 统一模式：使用与统一目录同源的版本名，按版本去重，不带渠道前缀与倍率。
+		// 目录成员以可路由模型清单为准，未定价模型同样纳入导出。
+		entryMap, skippedUnified := a.unifiedModelEntries(skipStr)
+		if len(entryMap) == 0 {
+			return nil, fmt.Errorf("没有可写入的模型：请先接入账号并刷新模型列表")
+		}
+		entries := make([]WorkBuddyModelEntry, 0, len(entryMap))
+		for _, e := range entryMap {
+			entries = append(entries, e)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+		raw, err := json.MarshalIndent(entries, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		res := &ModelsJSONResult{Path: path, Count: len(entries), Skipped: skippedUnified}
+		if st, serr := os.Stat(path); serr == nil && !st.IsDir() {
+			res.Existed = true
+			bak := fmt.Sprintf("%s.bak-%s", path, time.Now().Format("20060102-150405"))
+			if berr := copyFileForBackup(path, bak); berr != nil {
+				return nil, fmt.Errorf("备份原文件失败（已中止写入，原文件未改动）：%w", berr)
+			}
+			res.Backup = bak
+		}
+		if err := writeFileAtomic(path, append(raw, '\n'), 0o644); err != nil {
+			return nil, fmt.Errorf("写入失败：%w", err)
+		}
+		if res.Existed {
+			oldCount := countJSONArray(res.Backup)
+			res.Note = fmt.Sprintf("已覆盖原有 %d 条自定义模型，原文件备份为 %s", oldCount, filepath.Base(res.Backup))
+		} else {
+			res.Note = "已新建自定义模型清单（统一版本名）"
+		}
+		return res, nil
 	}
 
 	// 复用费率表那套「渠道 → 模型列表」，保证写入的模型集合与面板所见完全一致

@@ -35,8 +35,9 @@ type modelsJSONPreview struct {
 	// Skipped 无倍率、未纳入的模型数。
 	Skipped int `json:"skipped"`
 	// Endpoint 与 APIKeySet 只回显「是否已设置」，绝不回显 key 值。
-	Endpoint  string `json:"endpoint"`
-	APIKeySet bool   `json:"api_key_set"`
+	Endpoint      string `json:"endpoint"`
+	APIKeySet     bool   `json:"api_key_set"`
+	UnifiedModels bool   `json:"unified_models"`
 }
 
 // previewWorkBuddyModelsJSON 只读预览，不落任何盘。
@@ -45,10 +46,12 @@ func (a *App) previewWorkBuddyModelsJSON(exclude []provider.Kind) (*modelsJSONPr
 	if err != nil {
 		return nil, err
 	}
+	unifiedOn := a.unifiedEnabledNow()
 	pv := &modelsJSONPreview{
-		Path:      path,
-		Endpoint:  a.modelsJSONEndpoint(),
-		APIKeySet: a.adminAPIKey() != "",
+		Path:          path,
+		Endpoint:      a.modelsJSONEndpoint(),
+		APIKeySet:     a.adminAPIKey() != "",
+		UnifiedModels: unifiedOn,
 	}
 	if st, serr := os.Stat(path); serr == nil && !st.IsDir() {
 		pv.Exists = true
@@ -58,6 +61,12 @@ func (a *App) previewWorkBuddyModelsJSON(exclude []provider.Kind) (*modelsJSONPr
 	skip := make(map[string]bool, len(exclude))
 	for _, k := range exclude {
 		skip[k.String()] = true
+	}
+	if unifiedOn {
+		entryMap, skippedUnified := a.unifiedModelEntries(skip)
+		pv.WillWrite = len(entryMap)
+		pv.Skipped = skippedUnified
+		return pv, nil
 	}
 	a.pricingMu.Lock()
 	cached := a.pricingCache
